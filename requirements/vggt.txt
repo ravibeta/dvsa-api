@@ -1,0 +1,27 @@
+# Optional stack for the VGGT 3D reconstruction + semantic map endpoint (/api/v1/videos/vggt-slam/).
+#
+#   pip install -r requirements/vggt.txt
+#
+# Also needs `git` on PATH: Meta's facebookresearch/vggt and Nitai7846/semantic-vggt-slam are
+# downloaded at run time into DVSA_VGGT_HOME (see core/vggt_slam/lineage.py), not pip-installed.
+# torch: install the build that matches the GPU first. RTX 50-series (Blackwell, sm_120) needs
+# the CUDA 12.8+ wheels:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+# Tested setup (owner's workstation): torch 2.11.0+cu128, open3d 0.20.0, RTX 5060 Laptop GPU 8 GB.
+# Licences: see THIRD_PARTY_NOTICES.md (VGGT weights: use facebook/VGGT-1B-Commercial).
+-r base.txt
+
+# VGGT model code (from the downloaded checkout) + Hugging Face weights
+huggingface-hub>=0.25.0
+safetensors>=0.4.3
+einops>=0.8.0
+
+# Point cloud processing, RANSAC floor fitting, plots
+open3d>=0.18.0
+matplotlib>=3.6.0
+
+# OpenAI CLIP (dense features + text queries)
+ftfy>=6.1.1
+regex>=2023.12.25
+tqdm>=4.66
+clip @ git+https://github.com/openai/CLIP.git

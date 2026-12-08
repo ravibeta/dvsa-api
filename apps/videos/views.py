@@ -868,3 +868,118 @@ class OrthomosaicAPIView(APIView):
 
         return Response({"account_id": str(account_id), "video_pk": int(video_id),
                          **orthomosaic_jobs.status(account_id, video_id)}, status=status.HTTP_200_OK)
+
+
+class VggtSlamAPIView(APIView):
+    """3D reconstruction + open-vocabulary semantic map of an account's video (VGGT pipeline).
+
+    A direct tool endpoint like :class:`VehicleTrackingAPIView`. Runs the pipeline of
+    VGGT-SLAM-2-semantic.docx (see :mod:`apps.videos.vggt_slam`): keyframes -> one-pass VGGT
+    reconstruction -> approximate orthomosaic + occupancy grid -> dense CLIP features -> voxel
+    fusion -> floor plane / navigation grid / map exports -> optional text queries. It takes
+    minutes on a GPU, so it runs as a background job with per-stage checkpoints under::
+
+        {account_id}/images/{video_pk}/vggt/
+
+    ``PUT`` (``IsAuthenticated``): ``account_id`` and ``video_id`` (a :class:`VideoEntity` pk) are
+    required. Optional: ``voxel_size`` (fusion voxel edge, default ``DVSA_VGGT_VOXEL_SIZE``; 0.004
+    is finer and much slower), ``queries`` (search terms, list or comma-separated), ``force``
+    (start over), ``wait`` (run inline). Responses: ``200`` everything requested is already done
+    (``urls`` holds fresh read-SAS links) or ``wait`` finished; ``202`` job queued/running;
+    ``400`` bad input; ``404`` video not found; ``503`` disabled (``VGGT_ALLOWED``) or runtime
+    missing; ``500`` failure.
+
+    ``GET`` ``?account_id=&video_id=`` returns ``{state, stage?, stages, params, upstream,
+    lineage, urls}``; ``state`` is ``none | queued | running | completed | failed``.
+    """
+
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+    permission_classes = [permissions.IsAuthenticated]
+
+    @staticmethod
+    def _queries(data):
+        raw = data.getlist("queries") if hasattr(data, "getlist") else data.get("queries")
+        if raw in (None, "", []):
+            return []
+        items = raw if isinstance(raw, (list, tuple)) else [raw]
+        if len(items) == 1 and isinstance(items[0], str):
+            items = items[0].split(",")
+        queries = []
+        for item in items:
+            if not isinstance(item, str):
+                raise ValueError("queries must be strings")
+            q = item.strip()
+            if not q:
+                continue
+            if len(q) > 100:
+                raise ValueError("each query must be at most 100 characters")
+            if q not in queries:
+                queries.append(q)
+        limit = int(getattr(settings, "DVSA_VGGT_MAX_QUERIES", 5) or 5)
+        if len(queries) > limit:
+            raise ValueError(f"at most {limit} queries per request")
+        return queries
+
+    @staticmethod
+    def _entity(account_id, video_id):
+        if not account_id:
+            return None, Response({"error": "account_id is required"}, status=status.HTTP_400_BAD_REQUEST)
+        if not video_id:
+            return None, Response({"error": "video_id is required"}, status=status.HTTP_400_BAD_REQUEST)
+        entity = None
+        if str(video_id).isdigit():
+            entity = VideoEntity.objects.filter(pk=video_id, account_id=account_id).first()
+        if entity is None or not entity.sas_url:
+            return None, Response({"error": "video not found"}, status=status.HTTP_404_NOT_FOUND)
+        return entity, None
+
+    def put(self, request, pk=None, format=None):
+        data = request.data
+        account_id = data.get("account_id")
+        entity, error = self._entity(account_id, data.get("video_id"))
+        if error is not None:
+            return error
+        try:
+            voxel_size = _optional_float(data, "voxel_size")
+            queries = self._queries(data)
+        except ValueError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        if voxel_size is not None and not 0.001 <= voxel_size <= 1.0:
+            return Response({"error": "voxel_size must be between 0.001 and 1.0"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        from . import vggt_slam
+
+        account_id = str(account_id)
+        body = {"account_id": account_id, "video_pk": entity.pk}
+        reason = vggt_slam.unavailable_reason()
+        if reason:
+            return Response({**body, "state": vggt_slam.FAILED, "unavailable": True, "reason": reason},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        try:
+            result = vggt_slam.start_job(account_id, entity.pk, entity.sas_url, voxel_size=voxel_size,
+                                         queries=queries, force=_truthy(data.get("force")),
+                                         wait=_truthy(data.get("wait")))
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("vggt-slam request failed")
+            return Response({"error": str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        body.update(result)
+        state = result.get("state")
+        if state == vggt_slam.COMPLETED:
+            return Response(body, status=status.HTTP_200_OK)
+        if state == vggt_slam.FAILED:
+            code = (status.HTTP_503_SERVICE_UNAVAILABLE if result.get("unavailable")
+                    else status.HTTP_500_INTERNAL_SERVER_ERROR)
+            return Response(body, status=code)
+        return Response(body, status=status.HTTP_202_ACCEPTED)
+
+    def get(self, request, pk=None, format=None):
+        data = request.query_params
+        entity, error = self._entity(data.get("account_id"), data.get("video_id"))
+        if error is not None:
+            return error
+        from . import vggt_slam
+
+        account_id = str(data.get("account_id"))
+        return Response({"account_id": account_id, "video_pk": entity.pk,
+                         **vggt_slam.status(account_id, entity.pk)}, status=status.HTTP_200_OK)

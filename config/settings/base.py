@@ -446,6 +446,28 @@ DVSA_VEHICLES_SAS_HOURS = os.environ.get("DVSA_VEHICLES_SAS_HOURS", "24")
 DVSA_FFMPEG = os.environ.get("DVSA_FFMPEG", "")    # explicit ffmpeg path (else PATH, else imageio-ffmpeg)
 DVSA_FFPROBE = os.environ.get("DVSA_FFPROBE", "")
 
+# VGGT 3D reconstruction + semantic map (`/videos/vggt-slam/`, apps/videos/vggt_slam.py,
+# core/vggt_slam/). Off unless VGGT_ALLOWED; needs the optional stack in requirements/vggt.txt and
+# git (upstream repos are downloaded into DVSA_VGGT_HOME at run time). Gated Hugging Face weights
+# read HF_TOKEN from the environment. facebook/VGGT-1B is CC-BY-NC-4.0 (non-commercial): keep the
+# commercial checkpoint for any deployment. See THIRD_PARTY_NOTICES.md.
+VGGT_ALLOWED = os.environ.get("VGGT_ALLOWED", "false")
+DVSA_VGGT_ENGINE = os.environ.get("DVSA_VGGT_ENGINE", "onepass")       # "slam" reserved (VGGT-SLAM 2.0)
+DVSA_VGGT_CHECKPOINT = os.environ.get("DVSA_VGGT_CHECKPOINT", "facebook/VGGT-1B-Commercial")
+DVSA_VGGT_HOME = os.environ.get("DVSA_VGGT_HOME", str(BASE_DIR / "models" / "vggt"))
+DVSA_VGGT_REF = os.environ.get("DVSA_VGGT_REF", "main")                # facebookresearch/vggt ref
+DVSA_SEMANTIC_VGGT_SLAM_REF = os.environ.get("DVSA_SEMANTIC_VGGT_SLAM_REF", "main")
+DVSA_VGGT_UPDATE_HOURS = os.environ.get("DVSA_VGGT_UPDATE_HOURS", "24")  # upstream refresh interval
+DVSA_VGGT_FPS = os.environ.get("DVSA_VGGT_FPS", "1.25")                # keyframe sampling rate
+DVSA_VGGT_MAX_FRAMES = os.environ.get("DVSA_VGGT_MAX_FRAMES", "60")    # one-pass VRAM bound (8 GB)
+DVSA_VGGT_VOXEL_SIZE = os.environ.get("DVSA_VGGT_VOXEL_SIZE", "0.02")  # default fusion voxel size
+DVSA_VGGT_PRECISION = os.environ.get("DVSA_VGGT_PRECISION", "bf16")    # aggregator weights on CUDA (fp32 needs >8 GiB)
+DVSA_VGGT_WORK_DIR = os.environ.get("DVSA_VGGT_WORK_DIR", "")          # "" = temp dir per job
+DVSA_VGGT_MAX_JOBS = os.environ.get("DVSA_VGGT_MAX_JOBS", "1")         # concurrent GPU jobs
+DVSA_VGGT_MAX_QUERIES = os.environ.get("DVSA_VGGT_MAX_QUERIES", "5")   # search terms per request
+DVSA_VGGT_STAGE_TIMEOUT_S = os.environ.get("DVSA_VGGT_STAGE_TIMEOUT_S", "3600")
+DVSA_VGGT_SAS_HOURS = os.environ.get("DVSA_VGGT_SAS_HOURS", "24")
+
 # Orthomosaic (OpenDroneMap) generation from uploaded videos: `/videos/orthomosaic/` and the
 # background job started on upload. Needs Docker + the ODM image; when unavailable the job
 # just records `failed` and nothing else in the API is affected.

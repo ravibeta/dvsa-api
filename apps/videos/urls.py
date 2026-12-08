@@ -27,4 +27,6 @@ urlpatterns = [
     path('extract-frames/', views.FrameExtractAPIView.as_view(), name='extract-frames'),
     # Direct tool: annotated vehicle tracking MP4 (detect + track + moving/stationary).
     path('vehicles/', views.VehicleTrackingAPIView.as_view(), name='vehicles'),
+    # Direct tool: VGGT 3D reconstruction + semantic map (background job; GET polls).
+    path('vggt-slam/', views.VggtSlamAPIView.as_view(), name='vggt-slam'),
 ] + router.urls
