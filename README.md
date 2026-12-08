@@ -160,3 +160,46 @@ const live = new WebSocket("ws://localhost:8000/ws/flights/flight-42/telemetry/"
 live.onopen = () => live.send(JSON.stringify({type: "telemetry", lat: 47.61, lon: -122.2, alt: 80, t: 12.5}));
 live.onmessage = (e) => console.log(JSON.parse(e.data));     // {type, flight_id, data} for the owner's sockets
 ```
+
+## 🧭 3D reconstruction and semantic map (`/api/v1/videos/vggt-slam/`)
+
+Turns an uploaded drone video into a 3D point cloud, an approximate orthomosaic, an occupancy
+grid, ROS-ready map exports, and an open-vocabulary 3D map you can query with text, such as
+`"railway track"`. The pipeline comes from VGGT-SLAM-2-semantic: one VGGT forward pass
+(`facebook/VGGT-1B-Commercial`), then [semantic-vggt-slam](https://github.com/Nitai7846/semantic-vggt-slam)
+CLIP lifting and voxel fusion. It is optional and **off by default**:
+
+```bash
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128   # GPU build first
+pip install -r requirements/vggt.txt                                               # + git on PATH
+export VGGT_ALLOWED=true
+export HF_TOKEN=...    # access to the gated facebook/VGGT-1B-Commercial weights (never commit it)
+```
+
+```bash
+# Start (202), or get the stored result (200) when every requested stage is already done
+curl -X PUT http://localhost:8000/api/v1/videos/vggt-slam/ -H "Authorization: Bearer $ACCESS"      -H "Content-Type: application/json"      -d '{"account_id": "5", "video_id": 17, "voxel_size": 0.02, "queries": ["railway track"]}'
+# Poll: state none|queued|running|completed|failed, current stage, per-stage summaries, read-SAS urls
+curl "http://localhost:8000/api/v1/videos/vggt-slam/?account_id=5&video_id=17" -H "Authorization: Bearer $ACCESS"
+```
+
+Outputs are written to `{account_id}/images/{video_id}/vggt/` (next to `vehicles/`) in
+semantic-vggt-slam's layout:
+
+- `data/keyframes`, `data/pointclouds`, `data/clip_features`
+- `data/fused_semantic_pointcloud.npz`
+- `data/navigation/` (floor plane, occupancy grid, `exports/` with PNG, ROS PGM/YAML and the RGB orthomosaic overlay)
+- `output/` (`orthomosaic_approx.png`, `occupancy_grid.png`, `scene_aligned.ply`)
+- `output/<search_term>/` (`heatmaps/`, `result.json`, `highlight.ply`)
+
+`vggt_slam.json` records every stage's status, parameters and time, plus the upstream commits
+used. It is uploaded after each stage, so a retry resumes where the last run stopped:
+
+- a new `voxel_size` re-runs fusion onwards
+- a new search term runs only that query
+- `force` starts over.
+
+The upstream repositories are downloaded at run time and kept up to date. The fixed copies, and
+what changed in each, are listed in `core/vggt_slam/scripts/LINEAGE.md`. Licenses are in
+`THIRD_PARTY_NOTICES.md`. Note that `facebook/VGGT-1B` is **non-commercial**; use the commercial
+checkpoint for any deployment.

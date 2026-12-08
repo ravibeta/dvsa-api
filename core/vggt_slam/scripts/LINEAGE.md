@@ -1,0 +1,71 @@
+# Pipeline script lineage (scripts version `dvsa-1`)
+
+Every script used by `/api/v1/videos/vggt-slam/`, where it came from, and what dvsa-api
+changed. The machine-readable copy is `core/vggt_slam/lineage.py`; each job records the upstream
+commits it ran with and any upstream drift (`lineage.drift`) in its `vggt_slam.json` manifest.
+
+Hashes are SHA-256 of the origin file with line endings normalised to LF.
+
+## Upstream repositories (downloaded at run time, never vendored)
+
+| Name | Repository | Ref setting | License |
+|---|---|---|---|
+| `vggt` | <https://github.com/facebookresearch/vggt> | `DVSA_VGGT_REF` (default `main`) | VGGT License (commercial use permitted, except military; Acceptable Use Policy) |
+| `semantic-vggt-slam` | <https://github.com/Nitai7846/semantic-vggt-slam> | `DVSA_SEMANTIC_VGGT_SLAM_REF` (default `main`) | Apache-2.0 |
+
+Model weights are downloaded from Hugging Face: `DVSA_VGGT_CHECKPOINT` (default
+`facebook/VGGT-1B-Commercial`, gated) and OpenAI CLIP `ViT-L/14` (MIT).
+
+## Run straight from the upstream checkout
+
+| Script | Origin |
+|---|---|
+| `lift_and_fuse.py` | `semantic-vggt-slam/scripts/lift_and_fuse.py`. Identical to the owner's tested copy at `d236757` (sha256 `db6ef540…5d49a`); called with `--voxel_size` from the request. |
+
+## Vendored copies (`core/vggt_slam/scripts/`)
+
+### `extract_dense_clip.py` (Apache-2.0, Nitai Shah)
+Origin: [`scripts/extract_dense_clip.py@d236757`](https://github.com/Nitai7846/semantic-vggt-slam/blob/d2367570d99bd2990da5215bb83e8cb1c312aff7/scripts/extract_dense_clip.py), sha256 `617f56a625786925b4f1ae92dfe5981cc3eabb6ab2f4a35cff1bd0436e17e431`
+1. `v.conv1` input is cast to the conv weight dtype instead of `float()`. With fp16 CLIP weights on CUDA the upstream line fails; this fix comes from the owner's tested copy.
+
+### `query_and_visualize.py` (Apache-2.0, Nitai Shah)
+Origin: [`scripts/query_and_visualize.py@d236757`](https://github.com/Nitai7846/semantic-vggt-slam/blob/d2367570d99bd2990da5215bb83e8cb1c312aff7/scripts/query_and_visualize.py), sha256 `1347f176c3f071470f211b72326dce3ed3ed8a5d2001b32bdea319be722eed4b`
+1. `--voxel_size` replaces the hard-coded `VOXEL_SIZE`, which was 0.02 upstream and 0.004 in the owner's copy.
+2. Frame numbers are parsed from the digits of the id. `float("frame_0001")` raised an error upstream, and the sort key put every frame last. The owner's copy fixed the first problem only.
+3. Headless only: the Open3D viewer is replaced by `highlight.ply` and `result.json`.
+4. The output folder name is the query with anything outside `[a-z0-9_-]` replaced, because queries come from API requests.
+
+### `navigation_pipeline.py` (merged and pruned)
+Origins:
+- [`scripts/navigation/step_1_floor.py@d236757`](https://github.com/Nitai7846/semantic-vggt-slam/blob/d2367570d99bd2990da5215bb83e8cb1c312aff7/scripts/navigation/step_1_floor.py), sha256 `0ca65b8d50acf39cf521ce9497e0f47fba48f413d089f83554df131f3ada553c` (Apache-2.0)
+- [`scripts/navigation/step_2_create_grid.py@d236757`](https://github.com/Nitai7846/semantic-vggt-slam/blob/d2367570d99bd2990da5215bb83e8cb1c312aff7/scripts/navigation/step_2_create_grid.py), sha256 `ed2042b183eb2f4299376d36148a842870f1e644ff98387452d31f7d763612b2` (Apache-2.0)
+- the owner's `export_2d_maps.py` (VGGT-SLAM-2-semantic.docx), sha256 `880b090dd2af672ff8e4e22ecb8a97c5264e67e7d5c34320e292376184cb9247`
+
+Not used: `step_3_a_star.py` (needs start and goal points), `step_4_3d_path.py` and `visual_navigation.py` (interactive Open3D viewers).
+
+1. Step 1's RANSAC is unchanged, but the normal now points toward the first camera, so a positive height means above the ground. `--visualize` is removed.
+2. **Fix:** the grid lies on the fitted floor plane instead of world X/Z. Step 2 assumed a Y-up indoor robot, which turned the drone grid into a 3×21 strip.
+3. **Fix:** a single grid now has an explicit origin and a tri-state `occupancy` (-1 unknown, 0 free, 100 occupied). Previously `export_2d_maps` read step 2's `1 = traversable` as occupied, and ignored the `x_min`/`z_min` origin. `grid` keeps step 2's `1 = free` for step 3 compatibility.
+4. A cell is occupied when any of its points is more than `--obstacle_height` (0.025) above the floor. It is free when it holds floor inliers and isn't occupied.
+5. `--resolution` defaults to 2.5 × `--voxel_size`, the same ratio as upstream's 0.05 / 0.02.
+6. The colour loop is vectorised, and the job writes `navigation.json`.
+
+### `reconstruct_onepass.py` (engine `onepass`)
+Origin: the owner's `export_vggt_to_semantic_slam.py`, sha256 `0d0cedd328a320946e3699d4e51d295a3e78e00e969d6c0b28389b1ea18e8d66`
+1. `--keyframes`, `--pointclouds`, `--checkpoint` and `--conf_percentile` arguments replace the hard-coded values.
+2. bfloat16 autocast runs on CUDA only (fp16 before Ampere).
+3. Writes `reconstruction.json`.
+4. `--precision bf16` is the default on CUDA: it keeps the aggregator in bfloat16 and drops the unused depth and track heads. With fp32 weights, 58 frames peaked at 9.4 GiB on an 8 GiB GPU, and Windows spilled into shared memory (400 s). In bf16 the pass takes 21 s at 5.5 GiB, with points within 0.12% of the fp32 run.
+
+### `occupancy_from_pointclouds.py`
+Origin: the owner's `video_to_occupancy.py`, sha256 `29daf4c3b0949a837775534e7caf478d6ef3e7e84fa75d014facb931565c65a5`
+1. It reads the engine's per-keyframe point clouds instead of running ffmpeg and a second VGGT pass. The mask is the same top-65% confidence selection.
+2. Paths and thresholds are arguments, with the tested defaults.
+3. The rasterising loop is vectorised with the same rule (the highest point paints the cell), and the job writes `occupancy.json`.
+
+4. **Fix:** the plane normal now points toward the first camera, instead of following the `normal[2] >= 0` rule. In VGGT's camera frame +Z points at the ground, so the old rule made rooftops and trees negative: the elevation test flagged dips, and the orthomosaic painted the ground over the canopy. A normal anti-parallel to +Z is rotated 180° about X, which avoids the degenerate Rodrigues case.
+
+Known caveat, kept as tested: `scene_aligned.ply` holds the cleaned cloud *before* plane alignment.
+
+## Planned: engine `slam` (VGGT-SLAM 2.0)
+Not implemented. See the project notes on licensing. MIT-SPARK's `VGGT_SPARK` fork is CC-BY-NC-4.0, and SALAD loop closure is GPL-3.0.

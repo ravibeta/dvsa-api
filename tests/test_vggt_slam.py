@@ -1,0 +1,497 @@
+"""/videos/vggt-slam/: keyframes, lineage, stage planning, checkpoint resume, view (no GPU/Azure)."""
+
+import ast
+import importlib.util
+import json
+import os
+import pathlib
+from unittest import mock
+
+import numpy as np
+import pytest
+from django.test import override_settings
+from rest_framework.test import APIClient
+
+from apps.videos import vggt_slam
+from core.vggt_slam import keyframes, lineage
+
+SCRIPTS = pathlib.Path(lineage.SCRIPTS_DIR)
+
+
+def _load_script(name):
+    spec = importlib.util.spec_from_file_location(name.replace(".py", ""), SCRIPTS / name)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------------------- keyframes
+class TestKeyframes:
+    def test_interval_stretches_to_cap_frames(self):
+        assert keyframes.sampling_interval(43.0, 1.25, 60) == pytest.approx(0.8)
+        assert keyframes.sampling_interval(600.0, 1.25, 60) == pytest.approx(10.0)
+        with pytest.raises(ValueError):
+            keyframes.sampling_interval(10, 0, 60)
+
+    def test_extract_names_and_count(self, tmp_path):
+        cv2 = pytest.importorskip("cv2")
+        video = str(tmp_path / "v.avi")
+        writer = cv2.VideoWriter(video, cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (64, 48))
+        for i in range(40):  # 4 s at 10 fps
+            writer.write(np.full((48, 64, 3), i * 5, dtype=np.uint8))
+        writer.release()
+        out = tmp_path / "kf"
+        summary = keyframes.extract_keyframes(video, str(out), fps=1.25, max_frames=60)
+        names = sorted(os.listdir(out))
+        assert names[0] == "frame_0001.jpg" and len(names) == summary["frames"] == 5  # t=0,0.8,..,3.2
+        assert keyframes.extract_keyframes(video, str(tmp_path / "cap"), fps=10, max_frames=3)["frames"] == 3
+
+    def test_bad_video(self, tmp_path):
+        pytest.importorskip("cv2")
+        with pytest.raises(ValueError):
+            keyframes.extract_keyframes(str(tmp_path / "missing.mp4"), str(tmp_path / "kf"))
+
+
+# ------------------------------------------------------------------------------ lineage
+class TestLineage:
+    def test_every_vendored_script_documents_its_origins(self):
+        for script, origins in lineage.VENDORED.items():
+            text = (SCRIPTS / script).read_text(encoding="utf-8")
+            for origin in origins:
+                assert origin["sha256"] in text and origin["commit"] in text, (script, origin["path"])
+        md = (SCRIPTS / "LINEAGE.md").read_text(encoding="utf-8")
+        for script in lineage.VENDORED:
+            assert f"`{script}`" in md
+        assert (SCRIPTS / "LICENSE-semantic-vggt-slam").read_text(encoding="utf-8").lstrip().startswith("Apache")
+
+    def test_drift_detects_changed_and_missing(self, tmp_path):
+        root = tmp_path / "semantic"
+        nav = root / "scripts" / "navigation"
+        nav.mkdir(parents=True)
+        (root / "scripts" / "extract_dense_clip.py").write_text("changed upstream\n")
+        out = lineage.drift({"semantic-vggt-slam": str(root)})
+        status = {(d["script"], d["origin"]): d["status"] for d in out}
+        assert status[("extract_dense_clip.py", "scripts/extract_dense_clip.py")] == "changed"
+        assert status[("navigation_pipeline.py", "scripts/navigation/step_1_floor.py")] == "missing"
+        assert lineage.drift({}) == []
+
+    def test_sha_ignores_line_endings(self, tmp_path):
+        a, b = tmp_path / "a", tmp_path / "b"
+        a.write_bytes(b"x\r\ny\r\n")
+        b.write_bytes(b"x\ny\n")
+        assert lineage.file_sha256(str(a)) == lineage.file_sha256(str(b))
+
+
+# ------------------------------------------------------------------------ script helpers
+def test_query_slug_matches_script_and_blocks_traversal():
+    tree = ast.parse((SCRIPTS / "query_and_visualize.py").read_text(encoding="utf-8"))
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "query_slug")
+    ns = {"re": __import__("re")}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "slug", "exec"), ns)
+    for q in ("railway track", "../../etc/passwd", "Car / Truck", "  ", "Ünïcode road"):
+        assert ns["query_slug"](q) == vggt_slam.query_slug(q)
+        assert "/" not in vggt_slam.query_slug(q) and ".." not in vggt_slam.query_slug(q)
+    assert vggt_slam.query_slug("Railway Track") == "railway_track"
+
+
+class TestNavigationPipeline:
+    @pytest.fixture
+    def nav(self):
+        pytest.importorskip("matplotlib")
+        return _load_script("navigation_pipeline.py")
+
+    def test_grid_lies_on_the_floor_plane(self, nav):
+        # Nadir scene in VGGT's camera frame: ground ~ z = 0.55 (normal ~ +Z), a box rising toward the camera.
+        rng = np.random.default_rng(0)
+        ground = np.c_[rng.uniform(-1, 1, 4000), rng.uniform(-0.5, 0.5, 4000), np.full(4000, 0.55)]
+        box = np.c_[rng.uniform(0.2, 0.4, 300), rng.uniform(-0.1, 0.1, 300), rng.uniform(0.40, 0.50, 300)]
+        pts = np.vstack([ground, box])
+        normal = np.array([0.0, 0.0, -1.0])            # oriented towards the camera at the origin
+        heights = pts @ normal + 0.55
+        g = nav.build_grid(pts, heights, normal, resolution=0.05, floor_tolerance=0.01, obstacle_height=0.025)
+        occ = g["occupancy"]
+        # Upstream step 2 would project on X/Z and collapse the Z-constant ground into one row.
+        assert min(occ.shape) > 15
+        assert (occ == nav.FREE).sum() > (occ == nav.OCCUPIED).sum() > 0
+        box_cells = occ[g["row"][4000:], g["col"][4000:]]
+        assert (box_cells == nav.OCCUPIED).all()
+
+    def test_plane_axes_orthonormal(self, nav):
+        n = np.array([0.0143, 0.0131, -0.9998])
+        n /= np.linalg.norm(n)
+        u, v = nav.plane_axes(n)
+        for a, b in ((u, v), (u, n), (v, n)):
+            assert abs(a @ b) < 1e-9
+        assert np.linalg.norm(u) == pytest.approx(1) and np.linalg.norm(v) == pytest.approx(1)
+
+    def test_highest_point_paints_cell(self, nav):
+        cell = np.array([0, 0, 1, 1, 1])
+        height = np.array([0.1, 0.3, 0.2, 0.9, 0.5])
+        assert sorted(nav.top_point_per_cell(cell, height).tolist()) == [1, 3]
+
+
+@pytest.mark.parametrize("plane", [[0.0, 0.0, 1.0, -0.55], [0.0, 0.0, -1.0, 0.55],          # RANSAC sign either way
+                                   [-0.0143, -0.0131, 0.9998, -0.5505]])                  # the tested run's plane
+def test_occupancy_alignment_puts_elevated_points_above_ground(plane):
+    occ = _load_script("occupancy_from_pointclouds.py")
+    ground = np.array([[0.1, 0.2, 0.55], [-0.3, 0.1, 0.55], [0.2, -0.2, 0.55]])
+    roof = np.array([[0.0, 0.0, 0.45]])     # 0.1 closer to the camera (VGGT +Z points at the ground)
+    a, b, c, d = plane
+    n = np.linalg.norm([a, b, c])
+    ground[:, 2] = -(a * ground[:, 0] + b * ground[:, 1] + d) / c   # put the ground exactly on the plane
+    roof[:, 2] = -(a * roof[:, 0] + b * roof[:, 1] + d) / c - 0.1 * n / abs(c)
+    out = occ.align_to_ground(np.vstack([ground, roof]), np.array(plane))
+    assert np.allclose(out[:3, 2], 0, atol=1e-4)   # the original Rodrigues term adds ~1e-8 / s^2
+    assert out[3, 2] == pytest.approx(0.1, rel=0.05)
+
+
+def test_occupancy_vectorised_rule_matches_original_loop():
+    occ = _load_script("occupancy_from_pointclouds.py")
+    rng = np.random.default_rng(1)
+    cell, z = rng.integers(0, 50, 2000), rng.normal(size=2000)
+    expected = {}
+    for idx in np.argsort(z):         # the original bottom-to-top painting loop
+        expected[int(cell[idx])] = int(idx)
+    got = {int(cell[i]): int(i) for i in occ.top_point_per_cell(cell, z)}
+    assert got == expected
+
+
+# ------------------------------------------------------------------------- stage plan
+class TestPlan:
+    def opts(self, **kw):
+        return {"engine": "onepass", "checkpoint": "facebook/VGGT-1B-Commercial", "fps": 1.25,
+                "max_frames": 60, "voxel_size": 0.02, "precision": "bf16", **kw}
+
+    def fps(self, stages):
+        return {s["name"]: s["fingerprint"] for s in stages}
+
+    def test_order_and_layout(self):
+        stages = vggt_slam.plan(self.opts(), ["railway track"])
+        assert [s["name"] for s in stages] == ["keyframes", "reconstruct", "occupancy", "clip_features",
+                                               "fuse", "navigation", "query:railway_track"]
+        assert stages[-1]["outputs"] == ["output/railway_track"]
+        assert stages[0]["outputs"] == ["data/keyframes"]
+
+    def test_voxel_size_reruns_only_fusion_onwards(self):
+        a = self.fps(vggt_slam.plan(self.opts(), ["car"]))
+        b = self.fps(vggt_slam.plan(self.opts(voxel_size=0.004), ["car"]))
+        changed = {k for k in a if a[k] != b[k]}
+        assert changed == {"fuse", "navigation", "query:car"}
+        nav = vggt_slam.plan(self.opts(voxel_size=0.004), [])[5]
+        assert nav["params"] == {"voxel_size": 0.004, "resolution": 0.01}
+
+    def test_precision_change_reruns_reconstruction_onwards(self):
+        a = self.fps(vggt_slam.plan(self.opts(), []))
+        b = self.fps(vggt_slam.plan(self.opts(precision="fp32"), []))
+        assert {k for k in a if a[k] != b[k]} == {"reconstruct", "occupancy", "fuse", "navigation"}
+
+    def test_checkpoint_change_keeps_keyframes_and_clip(self):
+        a = self.fps(vggt_slam.plan(self.opts(), []))
+        b = self.fps(vggt_slam.plan(self.opts(checkpoint="other/model"), []))
+        assert {k for k in a if a[k] != b[k]} == {"reconstruct", "occupancy", "fuse", "navigation"}
+
+    def test_pending(self):
+        stages = vggt_slam.plan(self.opts(), [])
+        manifest = {"stages": {s["name"]: {"status": "completed", "fingerprint": s["fingerprint"]}
+                               for s in stages}}
+        assert vggt_slam.pending_stages(manifest, stages) == []
+        assert vggt_slam.pending_stages(manifest, vggt_slam.plan(self.opts(), ["tree"])) == ["query:tree"]
+
+
+# --------------------------------------------------------------------------- job runs
+class FakeBlob:
+    def __init__(self, store, name):
+        self.store, self.name = store, name
+
+    def exists(self):
+        return self.name in self.store
+
+    def upload_blob(self, data, overwrite=True, content_settings=None):
+        self.store[self.name] = data.read() if hasattr(data, "read") else data
+
+    def download_blob(self):
+        data = self.store[self.name]
+        return mock.Mock(readall=lambda: data, readinto=lambda fh: fh.write(data))
+
+
+class FakeContainer:
+    def __init__(self):
+        self.store = {}
+
+    def get_blob_client(self, name):
+        return FakeBlob(self.store, name)
+
+
+STAGE_FILES = {
+    "keyframes": ["data/keyframes/frame_0001.jpg"],
+    "reconstruct_onepass.py": ["data/pointclouds/frame_0001.npz"],
+    "occupancy_from_pointclouds.py": ["output/orthomosaic_approx.png", "output/occupancy_grid.png",
+                                      "output/scene_aligned.ply", "output/occupancy.json"],
+    "extract_dense_clip.py": ["data/clip_features/frame_0001_clip.pt"],
+    "lift_and_fuse.py": ["data/fused_semantic_pointcloud.npz"],
+    "navigation_pipeline.py": ["data/navigation/occupancy_grid.npz", "data/navigation/navigation.json"],
+}
+
+
+@pytest.fixture
+def job(monkeypatch, tmp_path):
+    """Run jobs against an in-memory container with fake stage scripts; records what ran."""
+    container = FakeContainer()
+    calls = []
+    fail_on = set()
+    work_root = tmp_path / "work"
+
+    def write(work_dir, rels):
+        for rel in rels:
+            path = os.path.join(work_dir, *rel.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"rel": rel}))
+
+    def fake_run_script(script, args, *, cwd, pythonpath):
+        name = os.path.basename(script)
+        calls.append((name, args))
+        if name in fail_on:
+            raise vggt_slam.StageFailed(f"{name} exploded")
+        if name == "query_and_visualize.py":
+            slug = vggt_slam.query_slug(args[args.index("--query") + 1])
+            write(cwd, [f"output/{slug}/result.json", f"output/{slug}/highlight.ply"])
+        else:
+            # inputs restored from storage must be present before a stage runs
+            if name in ("lift_and_fuse.py",):
+                assert os.path.isfile(os.path.join(cwd, "data", "pointclouds", "frame_0001.npz"))
+                assert os.path.isfile(os.path.join(cwd, "data", "clip_features", "frame_0001_clip.pt"))
+            write(cwd, STAGE_FILES[name])
+        return f"{name} ok"
+
+    def fake_keyframes(video, out_dir, fps, max_frames):
+        calls.append(("keyframes", [video]))
+        write(os.path.dirname(os.path.dirname(out_dir)), STAGE_FILES["keyframes"])
+        return {"frames": 1}
+
+    config = mock.Mock(input_container="input")
+    monkeypatch.setattr(vggt_slam, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(vggt_slam, "_checkouts", lambda: {
+        "vggt": {"path": "/x/vggt", "url": "u", "ref": "main", "commit": "aaa"},
+        "semantic-vggt-slam": {"path": "/x/sem", "url": "u", "ref": "main", "commit": "bbb"}})
+    monkeypatch.setattr(lineage, "drift", lambda checkouts: [])
+    monkeypatch.setattr(vggt_slam, "_container_client", lambda cfg: container)
+    monkeypatch.setattr(vggt_slam, "run_script", fake_run_script)
+    monkeypatch.setattr(keyframes, "extract_keyframes", fake_keyframes)
+    monkeypatch.setattr(vggt_slam.AzureEnvironmentConfig, "from_settings", classmethod(lambda cls: config))
+    monkeypatch.setattr("apps.videos.vehicles.fresh_source_url", lambda cfg, url: url)
+
+    def fake_download(url):
+        path = tmp_path / f"src-{len(calls)}.mp4"
+        path.write_bytes(b"video")
+        return str(path)
+
+    monkeypatch.setattr("core.azure.blob.download_blob_to_temp", fake_download)
+    monkeypatch.setattr("core.azure.blob.read_sas_for_blob",
+                        lambda cfg, name, **kw: f"https://sa/{name}?sig=x")
+
+    class Job:
+        pass
+
+    j = Job()
+    j.container, j.calls, j.fail_on, j.work_root = container, calls, fail_on, work_root
+
+    def run(work_dir=None, **kw):
+        with override_settings(DVSA_VGGT_WORK_DIR=str(work_dir or "")):
+            return vggt_slam.run_job("5", 17, "https://sa/input/5/v.mp4?sig=x", **kw)
+
+    def ran():
+        names = [c[0] for c in calls]
+        calls.clear()
+        return names
+
+    def manifest():
+        return json.loads(container.store["5/images/17/vggt/vggt_slam.json"])
+
+    j.run, j.ran, j.manifest = run, ran, manifest
+    return j
+
+
+@pytest.mark.django_db
+class TestRunJob:
+    ALL = ["keyframes", "reconstruct_onepass.py", "occupancy_from_pointclouds.py", "extract_dense_clip.py",
+           "lift_and_fuse.py", "navigation_pipeline.py"]
+
+    def test_full_run_uploads_layout_and_manifest(self, job):
+        out = job.run(queries=["railway track"], voxel_size=0.004)
+        assert out["state"] == "completed", out
+        assert job.ran() == self.ALL + ["query_and_visualize.py"]
+        m = job.manifest()
+        assert m["state"] == "completed" and m["params"]["voxel_size"] == 0.004
+        assert m["upstream"]["vggt"]["commit"] == "aaa" and m["lineage"]["scripts_version"] == "dvsa-1"
+        assert all(s["status"] == "completed" for s in m["stages"].values())
+        keys = set(job.container.store)
+        for rel in ("data/keyframes/frame_0001.jpg", "data/pointclouds/frame_0001.npz",
+                    "data/clip_features/frame_0001_clip.pt", "data/fused_semantic_pointcloud.npz",
+                    "data/navigation/occupancy_grid.npz", "output/orthomosaic_approx.png",
+                    "output/railway_track/result.json"):
+            assert f"5/images/17/vggt/{rel}" in keys
+        assert "output/railway_track/result.json" in out["urls"]
+        assert "data/fused_semantic_pointcloud.npz" in out["urls"]
+
+    def test_voxel_size_plumbed_to_every_stage_that_uses_it(self, job):
+        job.run(queries=["car"], voxel_size=0.004)
+        args = {name: a for name, a in job.calls}
+        for script in ("lift_and_fuse.py", "navigation_pipeline.py", "query_and_visualize.py"):
+            assert args[script][args[script].index("--voxel_size") + 1] == "0.004", script
+        nav = args["navigation_pipeline.py"]
+        assert nav[nav.index("--resolution") + 1] == "0.01"
+        assert args["reconstruct_onepass.py"][args["reconstruct_onepass.py"].index("--checkpoint") + 1] \
+            == "facebook/VGGT-1B-Commercial"
+        rec = args["reconstruct_onepass.py"]
+        assert rec[rec.index("--precision") + 1] == "bf16"
+
+    def test_retry_resumes_after_failed_stage(self, job):
+        job.fail_on.add("lift_and_fuse.py")
+        out = job.run()
+        assert out["state"] == "failed" and out["stage"] == "fuse" and "exploded" in out["reason"]
+        m = job.manifest()
+        assert m["state"] == "failed" and m["stages"]["fuse"]["status"] == "failed"
+        assert m["stages"]["clip_features"]["status"] == "completed"
+        job.ran()
+        job.fail_on.clear()
+        assert job.run()["state"] == "completed"
+        # fresh temp dir: completed inputs are restored from storage, not recomputed
+        assert job.ran() == ["lift_and_fuse.py", "navigation_pipeline.py"]
+
+    def test_new_voxel_size_or_query_runs_only_what_changed(self, job):
+        job.run()
+        job.ran()
+        job.run(queries=["tree"])
+        assert job.ran() == ["query_and_visualize.py"]
+        job.run(voxel_size=0.01, queries=["tree"])
+        assert job.ran() == ["lift_and_fuse.py", "navigation_pipeline.py", "query_and_visualize.py"]
+
+    def test_force_starts_over(self, job):
+        job.run()
+        job.ran()
+        job.run(force=True)
+        assert job.ran() == self.ALL
+
+    def test_persistent_work_dir_reuses_video(self, job):
+        wd = job.work_root
+        job.run(work_dir=wd)
+        assert (wd / "5-17" / "source.mp4").is_file() and (wd / "5-17" / "vggt_slam.json").is_file()
+
+    def test_unavailable_never_raises(self, job, monkeypatch):
+        monkeypatch.setattr(vggt_slam, "unavailable_reason", lambda: "VGGT is disabled")
+        out = job.run()
+        assert out == {"state": "failed", "stage": None, "reason": "VGGT is disabled", "unavailable": True}
+        assert job.container.store == {}
+
+
+@pytest.mark.django_db
+def test_start_job_returns_cached_result_without_running(job, monkeypatch):
+    job.run(queries=["car"])
+    job.ran()
+    out = vggt_slam.start_job("5", 17, "https://sa/v.mp4", queries=["car"])
+    assert out["state"] == "completed" and out["cached"] is True and job.ran() == []
+    started = []
+    monkeypatch.setattr(vggt_slam.threading, "Thread",
+                        lambda **kw: mock.Mock(start=lambda: started.append(kw["kwargs"])))
+    assert vggt_slam.start_job("5", 17, "https://sa/v.mp4", queries=["bus"])["state"] == "queued"
+    assert started == [{"voxel_size": None, "queries": ["bus"], "force": False}]
+    vggt_slam._active.clear()
+
+
+# ----------------------------------------------------------------------------- gate
+@override_settings(VGGT_ALLOWED="false")
+def test_disabled_by_default():
+    assert "VGGT_ALLOWED" in vggt_slam.unavailable_reason()
+
+
+@override_settings(VGGT_ALLOWED="true", DVSA_VGGT_ENGINE="slam")
+def test_slam_engine_reserved():
+    assert "not implemented" in vggt_slam.unavailable_reason()
+
+
+@override_settings(VGGT_ALLOWED="true")
+def test_missing_runtime_reported(monkeypatch):
+    monkeypatch.setattr("core.vggt_slam.runtime_missing", lambda: "open3d")
+    assert "requirements/vggt.txt" in vggt_slam.unavailable_reason()
+
+
+# ----------------------------------------------------------------------------- view
+@pytest.mark.django_db
+class TestView:
+    URL = "/api/v1/videos/vggt-slam/"
+
+    @pytest.fixture
+    def client(self):
+        from apps.users.models import User
+
+        c = APIClient()
+        c.force_authenticate(User.objects.create_user(email="vggt@example.com", password="pw-123456"))
+        return c
+
+    @pytest.fixture
+    def video(self):
+        from apps.videos.models import VideoEntity
+
+        entity = VideoEntity()
+        entity.create_video(account_id="5", sas_url="https://sadronevideo.blob.core.windows.net/input/5/v.mp4")
+        return entity
+
+    def test_requires_auth(self):
+        assert APIClient().put(self.URL, {}, format="json").status_code in (401, 403)
+
+    @pytest.mark.parametrize("payload,code", [
+        ({}, 400),
+        ({"account_id": "5"}, 400),
+        ({"account_id": "5", "video_id": "999"}, 404),
+        ({"account_id": "6", "video_id": "VID"}, 404),
+        ({"account_id": "5", "video_id": "VID", "voxel_size": "abc"}, 400),
+        ({"account_id": "5", "video_id": "VID", "voxel_size": 5}, 400),
+        ({"account_id": "5", "video_id": "VID", "queries": ["a", "b", "c", "d", "e", "f"]}, 400),
+        ({"account_id": "5", "video_id": "VID", "queries": ["x" * 101]}, 400),
+    ])
+    def test_validation(self, client, video, payload, code):
+        payload = {k: (video.pk if v == "VID" else v) for k, v in payload.items()}
+        with mock.patch.object(vggt_slam, "start_job") as start:
+            res = client.put(self.URL, payload, format="json")
+        assert res.status_code == code, res.content
+        start.assert_not_called()
+
+    def test_disabled_returns_503_before_any_work(self, client, video):
+        with override_settings(VGGT_ALLOWED="false"), mock.patch.object(vggt_slam, "start_job") as start:
+            res = client.put(self.URL, {"account_id": "5", "video_id": video.pk}, format="json")
+        assert res.status_code == 503 and res.json()["unavailable"] is True
+        start.assert_not_called()
+
+    def test_put_starts_job(self, client, video):
+        with mock.patch.object(vggt_slam, "unavailable_reason", return_value=None), \
+                mock.patch.object(vggt_slam, "start_job", return_value={"state": "queued"}) as start:
+            res = client.put(self.URL, {"account_id": "5", "video_id": video.pk, "voxel_size": 0.004,
+                                        "queries": "railway track, car", "force": "true"}, format="json")
+        assert res.status_code == 202 and res.json()["state"] == "queued"
+        assert start.call_args.kwargs == {"voxel_size": 0.004, "queries": ["railway track", "car"],
+                                          "force": True, "wait": False}
+
+    def test_put_completed_is_200(self, client, video):
+        with mock.patch.object(vggt_slam, "unavailable_reason", return_value=None), \
+                mock.patch.object(vggt_slam, "start_job", return_value={"state": "completed", "urls": {}}):
+            assert client.put(self.URL, {"account_id": "5", "video_id": video.pk},
+                              format="json").status_code == 200
+
+    def test_get_status(self, client, video):
+        with mock.patch.object(vggt_slam, "status", return_value={"state": "running", "stage": "fuse"}):
+            res = client.get(self.URL, {"account_id": "5", "video_id": video.pk})
+        assert res.status_code == 200 and res.json()["stage"] == "fuse"
+
+
+def test_stage_failure_leads_with_the_exception_line(tmp_path):
+    script = tmp_path / "boom.py"
+    script.write_text("import sys\nprint('working')\nraise RuntimeError('Cannot access gated repo')\n")
+    with pytest.raises(vggt_slam.StageFailed) as err:
+        vggt_slam.run_script(str(script), [], cwd=str(tmp_path), pythonpath=[])
+    first = str(err.value).splitlines()[0]
+    assert first == "boom.py exited with 1: RuntimeError: Cannot access gated repo"
+    assert "Traceback" in str(err.value)
+    ok = tmp_path / "ok.py"
+    ok.write_text("print('fine')\n")
+    assert vggt_slam.run_script(str(ok), [], cwd=str(tmp_path), pythonpath=[]) == "fine"

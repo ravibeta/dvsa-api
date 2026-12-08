@@ -1,0 +1,583 @@
+"""Background VGGT + semantic-vggt-slam jobs for an account's uploaded drone video.
+
+Runs the pipeline of VGGT-SLAM-2-semantic.docx on the video behind a ``VideoEntity`` and keeps
+every artefact next to the video's frames, in semantic-vggt-slam's own layout::
+
+    {account_id}/images/{video_pk}/vggt/vggt_slam.json                 manifest + checkpoints
+    {account_id}/images/{video_pk}/vggt/data/keyframes/frame_0001.jpg ...
+    {account_id}/images/{video_pk}/vggt/data/pointclouds/frame_0001.npz ...
+    {account_id}/images/{video_pk}/vggt/data/clip_features/frame_0001_clip.pt ...
+    {account_id}/images/{video_pk}/vggt/data/fused_semantic_pointcloud.npz
+    {account_id}/images/{video_pk}/vggt/data/navigation/{floor_plane,occupancy_grid}.npz, exports/...
+    {account_id}/images/{video_pk}/vggt/output/{orthomosaic_approx,occupancy_grid}.png, scene_aligned.ply
+    {account_id}/images/{video_pk}/vggt/output/<search_term>/heatmaps/*.png, result.json, highlight.ply
+
+Stages (in order): ``keyframes`` -> ``reconstruct`` (engine) -> ``occupancy`` -> ``clip_features``
+-> ``fuse`` -> ``navigation`` -> ``query:<term>`` per search term. Each stage has a fingerprint of
+its parameters and of the stages it depends on. The manifest is uploaded after every stage, so a
+retry resumes at the first stage that is missing, failed or has a different fingerprint (a new
+``voxel_size`` re-runs ``fuse`` onwards; a new search term runs only that query).
+
+Gated by ``VGGT_ALLOWED``; the runtime (``requirements/vggt.txt``) is checked before the video is
+downloaded. At most ``DVSA_VGGT_MAX_JOBS`` (default 1) jobs use the GPU at once. A job never
+raises into the caller; failures are recorded in the manifest and the job state.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional
+
+from django.conf import settings
+from django.core.cache import cache
+
+from core.azure.config import AzureEnvironmentConfig
+
+logger = logging.getLogger("apps.videos")
+
+QUEUED, RUNNING, COMPLETED, FAILED, NONE = "queued", "running", "completed", "failed", "none"
+MANIFEST = "vggt_slam.json"
+ENGINES = {"onepass": "reconstruct_onepass.py"}  # "slam" (VGGT-SLAM 2.0) is reserved for later
+CLIP_MODEL = "ViT-L/14"
+_STATE_TTL = 24 * 3600
+_LOG_TAIL = 15
+
+_guard = threading.Lock()
+_active: set = set()
+_slots: Optional[threading.BoundedSemaphore] = None
+
+
+class VggtUnavailable(RuntimeError):
+    """The feature is disabled or its runtime is missing (HTTP 503)."""
+
+
+class StageFailed(RuntimeError):
+    pass
+
+
+# ----------------------------------------------------------------------------- settings
+def _setting(name: str, default):
+    value = getattr(settings, name, default)
+    return default if value in (None, "") else value
+
+
+def _truthy(value) -> bool:
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def allowed() -> bool:
+    return _truthy(_setting("VGGT_ALLOWED", "false"))
+
+
+def engine() -> str:
+    return str(_setting("DVSA_VGGT_ENGINE", "onepass")).strip().lower()
+
+
+def default_voxel_size() -> float:
+    return float(_setting("DVSA_VGGT_VOXEL_SIZE", 0.02))
+
+
+def options(voxel_size: Optional[float] = None) -> Dict[str, Any]:
+    return dict(
+        engine=engine(),
+        checkpoint=str(_setting("DVSA_VGGT_CHECKPOINT", "facebook/VGGT-1B-Commercial")),
+        fps=float(_setting("DVSA_VGGT_FPS", 1.25)),
+        max_frames=int(_setting("DVSA_VGGT_MAX_FRAMES", 60)),
+        voxel_size=float(voxel_size if voxel_size is not None else default_voxel_size()),
+        precision=str(_setting("DVSA_VGGT_PRECISION", "bf16")).strip().lower(),
+    )
+
+
+def unavailable_reason() -> Optional[str]:
+    """Why a job cannot run here (checked before any download), or ``None``."""
+    from core.vggt_slam import runtime_missing  # noqa: PLC0415
+
+    if not allowed():
+        return "VGGT is disabled on this deployment (set VGGT_ALLOWED=true)"
+    if engine() not in ENGINES:
+        return f"DVSA_VGGT_ENGINE={engine()!r} is not implemented (available: {', '.join(ENGINES)})"
+    missing = runtime_missing()
+    if missing:
+        return f"{missing} is not installed (pip install -r requirements/vggt.txt)"
+    if shutil.which("git") is None and not os.path.isdir(os.path.join(_home(), "vggt", ".git")):
+        return "git is required to download the VGGT upstream repositories"
+    return None
+
+
+def _home() -> str:
+    return str(_setting("DVSA_VGGT_HOME", os.path.join(str(settings.BASE_DIR), "models", "vggt")))
+
+
+def _sas_hours() -> int:
+    return int(_setting("DVSA_VGGT_SAS_HOURS", 24))
+
+
+# ------------------------------------------------------------------------------ naming
+def blob_prefix(account_id, video_pk) -> str:
+    return f"{account_id}/images/{video_pk}/vggt"
+
+
+def query_slug(query: str) -> str:
+    """Folder name for a search term; must match query_and_visualize.py's ``query_slug``."""
+    import re  # noqa: PLC0415
+
+    return re.sub(r"[^a-z0-9_-]+", "_", query.strip().lower()).strip("_") or "query"
+
+
+# ---------------------------------------------------------------------------- stages
+def _fingerprint(name: str, params: Dict[str, Any], deps: List[str], fps: Dict[str, str]) -> str:
+    body = json.dumps({"stage": name, "params": params, "deps": {d: fps[d] for d in deps}}, sort_keys=True)
+    return hashlib.sha256(body.encode()).hexdigest()[:16]
+
+
+def plan(opts: Dict[str, Any], queries: List[str]) -> List[Dict[str, Any]]:
+    """Ordered stage specs with fingerprints for these options and search terms."""
+    vs = opts["voxel_size"]
+    specs = [
+        ("keyframes", {"fps": opts["fps"], "max_frames": opts["max_frames"]}, [],
+         ["data/keyframes"]),
+        ("reconstruct", {"engine": opts["engine"], "checkpoint": opts["checkpoint"], "conf_percentile": 35.0,
+                         "precision": opts["precision"]},
+         ["keyframes"], ["data/pointclouds"]),
+        ("occupancy", {"grid_res": 600, "obstacle_height": 0.025}, ["reconstruct"],
+         ["output/orthomosaic_approx.png", "output/occupancy_grid.png", "output/scene_aligned.ply",
+          "output/occupancy.json"]),
+        ("clip_features", {"model": CLIP_MODEL}, ["keyframes"], ["data/clip_features"]),
+        ("fuse", {"voxel_size": vs}, ["reconstruct", "clip_features"], ["data/fused_semantic_pointcloud.npz"]),
+        ("navigation", {"voxel_size": vs, "resolution": round(2.5 * vs, 6)}, ["fuse"], ["data/navigation"]),
+    ]
+    for q in queries:
+        slug = query_slug(q)
+        specs.append((f"query:{slug}", {"query": q, "voxel_size": vs},
+                      ["keyframes", "reconstruct", "clip_features", "fuse"], [f"output/{slug}"]))
+    fps: Dict[str, str] = {}
+    out = []
+    for name, params, deps, outputs in specs:
+        fps[name] = _fingerprint(name, params, deps, fps)
+        out.append({"name": name, "params": params, "deps": deps, "outputs": outputs, "fingerprint": fps[name]})
+    return out
+
+
+def _stage_done(manifest: Dict[str, Any], spec: Dict[str, Any]) -> bool:
+    st = (manifest.get("stages") or {}).get(spec["name"]) or {}
+    return st.get("status") == COMPLETED and st.get("fingerprint") == spec["fingerprint"]
+
+
+def pending_stages(manifest: Dict[str, Any], stages: List[Dict[str, Any]]) -> List[str]:
+    return [s["name"] for s in stages if not _stage_done(manifest, s)]
+
+
+# ------------------------------------------------------------------------------ state
+def _state_key(account_id, video_pk) -> str:
+    return f"vggt-slam:{account_id}:{video_pk}"
+
+
+def get_state(account_id, video_pk) -> Dict[str, Any]:
+    return cache.get(_state_key(account_id, video_pk)) or {"state": NONE}
+
+
+def _set_state(account_id, video_pk, state: str, **extra) -> Dict[str, Any]:
+    value = {"state": state, **extra}
+    cache.set(_state_key(account_id, video_pk), value, _STATE_TTL)
+    return value
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ------------------------------------------------------------------------- storage I/O
+def _container_client(config: AzureEnvironmentConfig):
+    from core.azure import blob as azure_blob  # noqa: PLC0415
+
+    return azure_blob.service_client(config).get_container_client(config.input_container)
+
+
+def load_manifest(config: AzureEnvironmentConfig, account_id, video_pk) -> Dict[str, Any]:
+    """The stored manifest, or ``{}`` when none exists (or storage is unreachable)."""
+    try:
+        blob = _container_client(config).get_blob_client(f"{blob_prefix(account_id, video_pk)}/{MANIFEST}")
+        if not blob.exists():
+            return {}
+        return json.loads(blob.download_blob().readall())
+    except Exception as exc:  # noqa: BLE001 - treat as no checkpoint
+        logger.info("vggt manifest unavailable: %s", exc)
+        return {}
+
+
+_CONTENT_TYPES = {".jpg": "image/jpeg", ".png": "image/png", ".json": "application/json",
+                  ".yaml": "text/yaml", ".pgm": "image/x-portable-graymap"}
+
+
+def _upload_paths(config, prefix: str, work_dir: str, rel_paths: List[str]) -> List[str]:
+    """Upload files/directories (relative to ``work_dir``); return the uploaded relative files."""
+    from azure.storage.blob import ContentSettings  # noqa: PLC0415
+
+    container = _container_client(config)
+    uploaded = []
+    for rel in rel_paths:
+        root = os.path.join(work_dir, *rel.split("/"))
+        files = [root] if os.path.isfile(root) else [
+            os.path.join(d, f) for d, _, names in os.walk(root) for f in sorted(names)]
+        for path in files:
+            name = os.path.relpath(path, work_dir).replace(os.sep, "/")
+            ctype = _CONTENT_TYPES.get(os.path.splitext(name)[1].lower(), "application/octet-stream")
+            with open(path, "rb") as fh:
+                container.get_blob_client(f"{prefix}/{name}").upload_blob(
+                    fh, overwrite=True, content_settings=ContentSettings(content_type=ctype))
+            uploaded.append(name)
+    return uploaded
+
+
+def _download_files(config, prefix: str, work_dir: str, rel_files: List[str]) -> None:
+    container = _container_client(config)
+    for name in rel_files:
+        path = os.path.join(work_dir, *name.split("/"))
+        if os.path.isfile(path):
+            continue
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            container.get_blob_client(f"{prefix}/{name}").download_blob().readinto(fh)
+
+
+def _save_manifest(config, prefix: str, work_dir: str, manifest: Dict[str, Any]) -> None:
+    manifest["updated_at"] = _now()
+    with open(os.path.join(work_dir, MANIFEST), "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=1)
+    _upload_paths(config, prefix, work_dir, [MANIFEST])
+
+
+def result_urls(config: AzureEnvironmentConfig, account_id, video_pk, manifest: Dict[str, Any]) -> Dict[str, str]:
+    """Fresh read-SAS URLs for the headline outputs of completed stages."""
+    from core.azure import blob as azure_blob  # noqa: PLC0415
+
+    prefix = blob_prefix(account_id, video_pk)
+    wanted = {"vggt_slam.json", "output/orthomosaic_approx.png", "output/occupancy_grid.png",
+              "output/scene_aligned.ply", "data/fused_semantic_pointcloud.npz",
+              "data/navigation/occupancy_grid.png", "data/navigation/navigation.json",
+              "data/navigation/exports/occupancy_map.png", "data/navigation/exports/occupancy_map.pgm",
+              "data/navigation/exports/occupancy_map.yaml", "data/navigation/exports/orthomosaic_2d.png",
+              "data/navigation/exports/orthomosaic_occupancy_overlay.png"}
+    names = {MANIFEST} if manifest else set()
+    for name, st in (manifest.get("stages") or {}).items():
+        if st.get("status") != COMPLETED:
+            continue
+        for f in st.get("files") or []:
+            if f in wanted or (name.startswith("query:") and f.rsplit("/", 1)[-1] in ("result.json", "highlight.ply")):
+                names.add(f)
+    return {n: azure_blob.read_sas_for_blob(config, f"{prefix}/{n}", ttl_hours=_sas_hours()) for n in sorted(names)}
+
+
+# ---------------------------------------------------------------------------- running
+def _semaphore() -> threading.BoundedSemaphore:
+    global _slots
+    with _guard:
+        if _slots is None:
+            _slots = threading.BoundedSemaphore(max(1, int(_setting("DVSA_VGGT_MAX_JOBS", 1))))
+        return _slots
+
+
+def run_script(script: str, args: List[str], *, cwd: str, pythonpath: List[str]) -> str:
+    """Run a pipeline script with dvsa-api's interpreter; return the stdout tail."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([*pythonpath, env.get("PYTHONPATH", "")]).strip(os.pathsep)
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    timeout = int(_setting("DVSA_VGGT_STAGE_TIMEOUT_S", 3600))
+    try:
+        proc = subprocess.run([sys.executable, script, *args], cwd=cwd, env=env, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise StageFailed(f"{os.path.basename(script)} timed out after {timeout}s") from exc
+    tail = "\n".join((proc.stdout or "").strip().splitlines()[-_LOG_TAIL:])
+    if proc.returncode != 0:
+        lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+        # Lead with the final exception line; the traceback tail follows for the manifest.
+        raise StageFailed(f"{os.path.basename(script)} exited with {proc.returncode}: "
+                          f"{lines[-1] if lines else ''}\n" + "\n".join(lines[-_LOG_TAIL:-1]))
+    return tail
+
+
+def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]]:
+    from core.vggt_slam import keyframes, lineage  # noqa: PLC0415
+
+    w = ctx["work_dir"]
+
+    def p(*parts):
+        return os.path.join(w, *parts)
+
+    def script(name, args, pythonpath=()):
+        return {"log_tail": run_script(lineage.script_path(name), args, cwd=w, pythonpath=list(pythonpath))}
+
+    def _keyframes(spec):
+        shutil.rmtree(p("data", "keyframes"), ignore_errors=True)
+        video = ctx["fetch_video"]()
+        return {"summary": keyframes.extract_keyframes(video, p("data", "keyframes"), fps=spec["params"]["fps"],
+                                                       max_frames=spec["params"]["max_frames"])}
+
+    def _reconstruct(spec):
+        shutil.rmtree(p("data", "pointclouds"), ignore_errors=True)
+        prm = spec["params"]
+        return script(ENGINES[prm["engine"]],
+                      ["--keyframes", p("data", "keyframes"), "--pointclouds", p("data", "pointclouds"),
+                       "--checkpoint", prm["checkpoint"], "--conf_percentile", str(prm["conf_percentile"]),
+                       "--precision", prm["precision"]],
+                      [ctx["checkouts"]["vggt"]["path"]])
+
+    def _occupancy(spec):
+        prm = spec["params"]
+        return script("occupancy_from_pointclouds.py",
+                      ["--pointclouds", p("data", "pointclouds"), "--output", p("output"),
+                       "--grid_res", str(prm["grid_res"]), "--obstacle_height", str(prm["obstacle_height"])])
+
+    def _clip(spec):
+        shutil.rmtree(p("data", "clip_features"), ignore_errors=True)
+        return script("extract_dense_clip.py",
+                      ["--input_dir", p("data", "keyframes"), "--output_dir", p("data", "clip_features")])
+
+    def _fuse(spec):
+        upstream = ctx["checkouts"]["semantic-vggt-slam"]["path"]
+        return {"log_tail": run_script(
+            os.path.join(upstream, *lineage.UPSTREAM_SCRIPTS["lift_and_fuse.py"]["path"].split("/")),
+            ["--npz_dir", p("data", "pointclouds"), "--pt_dir", p("data", "clip_features"),
+             "--output", p("data", "fused_semantic_pointcloud.npz"),
+             "--voxel_size", str(spec["params"]["voxel_size"])], cwd=w, pythonpath=[])}
+
+    def _navigation(spec):
+        shutil.rmtree(p("data", "navigation"), ignore_errors=True)
+        return script("navigation_pipeline.py",
+                      ["--fused", p("data", "fused_semantic_pointcloud.npz"), "--output_dir", p("data", "navigation"),
+                       "--voxel_size", str(spec["params"]["voxel_size"]),
+                       "--resolution", str(spec["params"]["resolution"])])
+
+    def _query(spec):
+        prm = spec["params"]
+        shutil.rmtree(p("output", query_slug(prm["query"])), ignore_errors=True)
+        return script("query_and_visualize.py",
+                      ["--fused", p("data", "fused_semantic_pointcloud.npz"), "--pt_dir", p("data", "clip_features"),
+                       "--kf_dir", p("data", "keyframes"), "--npz_dir", p("data", "pointclouds"),
+                       "--query", prm["query"], "--output_dir", p("output"),
+                       "--voxel_size", str(prm["voxel_size"]), "--no_visualize"])
+
+    return {"keyframes": _keyframes, "reconstruct": _reconstruct, "occupancy": _occupancy,
+            "clip_features": _clip, "fuse": _fuse, "navigation": _navigation, "query": _query}
+
+
+def _summary_file(work_dir: str, spec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The JSON summary a stage writes (if any), for the manifest."""
+    candidates = {"reconstruct": "data/pointclouds/reconstruction.json", "occupancy": "output/occupancy.json",
+                  "navigation": "data/navigation/navigation.json"}
+    rel = candidates.get(spec["name"])
+    if spec["name"].startswith("query:"):
+        rel = f"{spec['outputs'][0]}/result.json"
+    path = os.path.join(work_dir, *rel.split("/")) if rel else None
+    if path and os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if spec["name"].startswith("query:"):
+            data = {k: data.get(k) for k in ("highlighted", "selected_points", "centroid", "best_cluster")}
+        return data
+    return None
+
+
+def _checkouts() -> Dict[str, Dict[str, str]]:
+    from core.vggt_slam import lineage, upstream  # noqa: PLC0415
+
+    hours = float(_setting("DVSA_VGGT_UPDATE_HOURS", 24))
+    out = {}
+    for name, repo in lineage.REPOS.items():
+        ref = str(_setting(repo["ref_setting"], "main"))
+        out[name] = upstream.ensure_checkout(name, repo["url"], ref, _home(), hours)
+    return out
+
+
+def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float] = None,
+            queries: Optional[List[str]] = None, force: bool = False) -> Dict[str, Any]:
+    """Run (or resume) the pipeline for one video. Never raises; returns the final state."""
+    from core.azure import blob as azure_blob  # noqa: PLC0415
+    from core.vggt_slam import lineage  # noqa: PLC0415
+
+    from .vehicles import fresh_source_url  # noqa: PLC0415 - reuse, unchanged
+
+    key = (str(account_id), str(video_pk))
+    persistent_root = str(_setting("DVSA_VGGT_WORK_DIR", ""))
+    work_dir = None
+    manifest: Dict[str, Any] = {}
+    current = None
+    config = None
+    prefix = blob_prefix(account_id, video_pk)
+    try:
+        with _semaphore():
+            _set_state(account_id, video_pk, RUNNING, stage="setup")
+            reason = unavailable_reason()
+            if reason:
+                raise VggtUnavailable(reason)
+            config = AzureEnvironmentConfig.from_settings()
+            opts = options(voxel_size)
+            stages = plan(opts, list(queries or []))
+            if persistent_root:
+                work_dir = os.path.join(persistent_root, f"{account_id}-{video_pk}")
+                if force:
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                os.makedirs(work_dir, exist_ok=True)
+            else:
+                work_dir = tempfile.mkdtemp(prefix="dvsa-vggt-")
+
+            manifest = {} if force else load_manifest(config, account_id, video_pk)
+            manifest.update(version=1, engine=opts["engine"], account_id=str(account_id), video_pk=str(video_pk),
+                            blob_prefix=prefix, state=RUNNING, error=None, started_at=_now())
+            manifest.setdefault("stages", {})
+            manifest["params"] = {**opts, "queries": list(queries or [])}
+
+            checkouts = _checkouts()
+            manifest["upstream"] = {n: {k: c[k] for k in ("url", "ref", "commit")} for n, c in checkouts.items()}
+            drift = lineage.drift({n: c["path"] for n, c in checkouts.items()})
+            manifest["lineage"] = {"scripts_version": lineage.SCRIPTS_VERSION, "drift": drift}
+            if drift:
+                logger.warning("vggt vendored scripts differ from upstream: %s", drift)
+
+            video_holder: Dict[str, str] = {}
+
+            def fetch_video() -> str:
+                if "path" not in video_holder:
+                    path = os.path.join(work_dir, "source.mp4")
+                    if not os.path.isfile(path):
+                        tmp = azure_blob.download_blob_to_temp(fresh_source_url(config, source_url))
+                        shutil.move(tmp, path)
+                    video_holder["path"] = path
+                return video_holder["path"]
+
+            ctx = {"work_dir": work_dir, "checkouts": checkouts, "fetch_video": fetch_video}
+            runners = _stage_runners(ctx)
+            by_name = {s["name"]: s for s in stages}
+
+            def ensure_local(name: str) -> None:
+                st = manifest["stages"].get(name) or {}
+                _download_files(config, prefix, work_dir, st.get("files") or [])
+
+            executed: set = set()
+            for spec in stages:
+                current = spec["name"]
+                if _stage_done(manifest, spec) and not executed.intersection(spec["deps"]):
+                    continue
+                executed.add(current)
+                for dep in spec["deps"]:
+                    if _stage_done(manifest, by_name[dep]):
+                        ensure_local(dep)
+                _set_state(account_id, video_pk, RUNNING, stage=current)
+                t0 = time.perf_counter()
+                manifest["stages"][current] = {"status": RUNNING, "fingerprint": spec["fingerprint"],
+                                               "params": spec["params"], "started_at": _now()}
+                _save_manifest(config, prefix, work_dir, manifest)
+                runner = runners["query" if current.startswith("query:") else current]
+                result = runner(spec) or {}
+                files = _upload_paths(config, prefix, work_dir, spec["outputs"])
+                manifest["stages"][current].update(
+                    status=COMPLETED, completed_at=_now(), seconds=round(time.perf_counter() - t0, 2),
+                    files=files, summary=result.get("summary") or _summary_file(work_dir, spec),
+                    log_tail=result.get("log_tail"))
+                _save_manifest(config, prefix, work_dir, manifest)
+            current = None
+            manifest.update(state=COMPLETED, completed_at=_now())
+            _save_manifest(config, prefix, work_dir, manifest)
+            logger.info("vggt-slam for video %s completed (%s)", video_pk, prefix)
+            return _set_state(account_id, video_pk, COMPLETED, blob_prefix=prefix,
+                              urls=result_urls(config, account_id, video_pk, manifest))
+    except Exception as exc:  # noqa: BLE001 - must never impact the rest of the system
+        unavailable = isinstance(exc, VggtUnavailable) or type(exc).__name__ == "UpstreamUnavailable"
+        logger.warning("vggt-slam for video %s %s at stage %s: %s", video_pk,
+                       "unavailable" if unavailable else "failed", current, exc)
+        if manifest and config is not None and work_dir:
+            try:
+                if current and current in manifest.get("stages", {}):
+                    manifest["stages"][current].update(status=FAILED, error=str(exc)[:1000])
+                manifest.update(state=FAILED, error=str(exc)[:1000])
+                _save_manifest(config, prefix, work_dir, manifest)
+            except Exception as save_exc:  # noqa: BLE001
+                logger.info("vggt manifest save after failure failed: %s", save_exc)
+        return _set_state(account_id, video_pk, FAILED, stage=current, reason=str(exc)[:500],
+                          unavailable=unavailable)
+    finally:
+        if work_dir and not persistent_root:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        with _guard:
+            _active.discard(key)
+
+
+def status(account_id, video_pk, config: Optional[AzureEnvironmentConfig] = None) -> Dict[str, Any]:
+    """Job state merged with the stored manifest (survives restarts / other workers)."""
+    state = dict(get_state(account_id, video_pk))
+    try:
+        config = config or AzureEnvironmentConfig.from_settings()
+        manifest = load_manifest(config, account_id, video_pk)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("vggt status lookup failed: %s", exc)
+        return state
+    if not manifest:
+        return state
+    if state["state"] not in (QUEUED, RUNNING):
+        state["state"] = manifest.get("state") or NONE
+        if manifest.get("error"):
+            state.setdefault("reason", manifest["error"])
+    state["blob_prefix"] = blob_prefix(account_id, video_pk)
+    state["stages"] = {n: {k: s.get(k) for k in ("status", "seconds", "summary", "error") if s.get(k) is not None}
+                       for n, s in (manifest.get("stages") or {}).items()}
+    state["params"] = manifest.get("params")
+    state["upstream"] = manifest.get("upstream")
+    state["lineage"] = manifest.get("lineage")
+    try:
+        state["urls"] = result_urls(config, account_id, video_pk, manifest)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("vggt url minting failed: %s", exc)
+    return state
+
+
+def start_job(account_id, video_pk, source_url: Optional[str], *, voxel_size: Optional[float] = None,
+              queries: Optional[List[str]] = None, force: bool = False, wait: bool = False,
+              config: Optional[AzureEnvironmentConfig] = None) -> Dict[str, Any]:
+    """Start (or reuse) the background job for a video; returns the current state immediately.
+
+    Returns the stored result without starting anything when every requested stage is already
+    complete with the same fingerprint (unless ``force``). With ``wait=True`` the job runs inline.
+    """
+    if not source_url:
+        return {"state": FAILED, "reason": "no source video url"}
+    key = (str(account_id), str(video_pk))
+    with _guard:
+        busy = key in _active
+    if busy:
+        return get_state(account_id, video_pk)
+    if not force:
+        try:
+            config = config or AzureEnvironmentConfig.from_settings()
+            manifest = load_manifest(config, account_id, video_pk)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("vggt manifest lookup failed: %s", exc)
+            manifest = {}
+        if manifest and not pending_stages(manifest, plan(options(voxel_size), list(queries or []))):
+            return {**status(account_id, video_pk, config), "state": COMPLETED, "cached": True}
+    with _guard:
+        if key in _active:
+            return get_state(account_id, video_pk)
+        _active.add(key)
+    _set_state(account_id, video_pk, QUEUED)
+    kwargs = dict(voxel_size=voxel_size, queries=queries, force=force)
+    if wait:
+        return run_job(account_id, video_pk, source_url, **kwargs)
+    try:
+        threading.Thread(target=run_job, args=(account_id, video_pk, source_url), kwargs=kwargs,
+                         name=f"vggt-slam-{video_pk}", daemon=True).start()
+    except Exception as exc:  # noqa: BLE001
+        with _guard:
+            _active.discard(key)
+        return _set_state(account_id, video_pk, FAILED, reason=str(exc)[:500])
+    return get_state(account_id, video_pk)
