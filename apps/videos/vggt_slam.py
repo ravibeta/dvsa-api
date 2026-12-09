@@ -25,10 +25,12 @@ raises into the caller; failures are recorded in the manifest and the job state.
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -581,3 +583,358 @@ def start_job(account_id, video_pk, source_url: Optional[str], *, voxel_size: Op
             _active.discard(key)
         return _set_state(account_id, video_pk, FAILED, reason=str(exc)[:500])
     return get_state(account_id, video_pk)
+
+
+# ----------------------------------------------------------------------- scene search
+# Text search over a finished reconstruction, used by PUT /vggt-slam/ with ``queries`` and by the
+# chat (``core.azure.agents``). It is independent of the per-video job lock and of Azure AI
+# Search: a stored result is read straight from blob storage; a new term runs the query script
+# in a worker thread against inputs cached in the system temp folder (last few videos only),
+# then stores ``output/<term>/`` plus a ``query.json`` fingerprint next to the job's outputs.
+SEARCH_CORE_STAGES = ("keyframes", "reconstruct", "clip_features", "fuse")
+_SEARCH_CACHE_VIDEOS = 2
+_SEARCH_SIDECAR = "query.json"
+_search_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="vggt-search")
+_search_guard = threading.Lock()
+_search_inflight: Dict[tuple, concurrent.futures.Future] = {}
+_cache_locks: Dict[str, threading.Lock] = {}
+_HEATMAP_RE = re.compile(r"rank(\d+)_(.+)\.png$")
+
+
+def _search_cache_root() -> str:
+    return os.path.join(tempfile.gettempdir(), "dvsa-vggt-cache")
+
+
+def _manifest_options(manifest: Dict[str, Any]) -> Dict[str, Any]:
+    """The options a stored reconstruction was built with (fingerprints are derived from them)."""
+    params = manifest.get("params") or {}
+    opts = options(params.get("voxel_size"))
+    opts.update({k: params[k] for k in ("engine", "checkpoint", "fps", "max_frames", "precision")
+                 if params.get(k) is not None})
+    return opts
+
+
+def _search_spec(opts: Dict[str, Any], term: str) -> Dict[str, Any]:
+    return plan(opts, [term])[-1]
+
+
+def search_ready(manifest: Dict[str, Any], opts: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """``None`` when the stages a text search needs are complete, else why not."""
+    if not manifest:
+        return "no 3D reconstruction exists for this video"
+    opts = opts or _manifest_options(manifest)
+    stages = {s["name"]: s for s in plan(opts, [])}
+    for name in SEARCH_CORE_STAGES:
+        if not _stage_done(manifest, stages[name]):
+            return f"the 3D reconstruction is not finished (stage {name})"
+    return None
+
+
+def _read_blob_json(config, name: str) -> Optional[Dict[str, Any]]:
+    try:
+        blob = _container_client(config).get_blob_client(name)
+        if not blob.exists():
+            return None
+        return json.loads(blob.download_blob().readall())
+    except Exception as exc:  # noqa: BLE001
+        logger.info("vggt search blob %s unreadable: %s", name, exc)
+        return None
+
+
+def _frame_time(frame_id: str, interval_s: Optional[float]) -> Optional[float]:
+    digits = re.findall(r"\d+", frame_id)
+    if not digits or not interval_s:
+        return None
+    return round((int(digits[-1]) - 1) * float(interval_s), 1)  # frame_0001 is at t = 0
+
+
+def _summarize_search(term: str, slug: str, data: Dict[str, Any], manifest: Dict[str, Any],
+                      files: List[str], cached: bool) -> Dict[str, Any]:
+    kf = ((manifest.get("stages") or {}).get("keyframes") or {}).get("summary") or {}
+    interval, duration = kf.get("interval_s"), kf.get("duration_s")
+    matches = []
+    for name in data.get("heatmaps") or []:
+        m = _HEATMAP_RE.match(name)
+        if m:
+            matches.append({"rank": int(m.group(1)), "frame": m.group(2), "t": _frame_time(m.group(2), interval),
+                            "heatmap": f"output/{slug}/heatmaps/{name}"})
+    matches.sort(key=lambda x: x["rank"])
+    return {"term": term, "slug": slug, "state": COMPLETED, "cached": cached,
+            "highlighted": data.get("highlighted"), "selected_points": data.get("selected_points"),
+            "centroid": data.get("centroid"), "guide_frames": data.get("guide_frames") or [],
+            "matches": matches, "interval_s": interval, "duration_s": duration, "files": files}
+
+
+def _cached_search(config, prefix: str, manifest: Dict[str, Any], spec: Dict[str, Any],
+                   term: str) -> Optional[Dict[str, Any]]:
+    """A stored result for this term and reconstruction (job stage or earlier search), or ``None``."""
+    slug = query_slug(term)
+    files = None
+    st = (manifest.get("stages") or {}).get(spec["name"]) or {}
+    if st.get("status") == COMPLETED and st.get("fingerprint") == spec["fingerprint"]:
+        files = st.get("files") or []
+    else:
+        side = _read_blob_json(config, f"{prefix}/output/{slug}/{_SEARCH_SIDECAR}")
+        if side and side.get("fingerprint") == spec["fingerprint"]:
+            files = side.get("files") or []
+    if files is None:
+        return None
+    data = _read_blob_json(config, f"{prefix}/output/{slug}/result.json")
+    if data is None:
+        return None
+    return _summarize_search(term, slug, data, manifest, files, cached=True)
+
+
+def _cache_lock(key: str) -> threading.Lock:
+    with _search_guard:
+        return _cache_locks.setdefault(key, threading.Lock())
+
+
+def _prune_search_cache(root: str, keep: str) -> None:
+    try:
+        dirs = sorted((os.path.join(root, d) for d in os.listdir(root)), key=os.path.getmtime, reverse=True)
+    except OSError:
+        return
+    for path in dirs[_SEARCH_CACHE_VIDEOS:]:
+        name = os.path.basename(path)
+        lock = _cache_lock(name)
+        if name != keep and lock.acquire(blocking=False):
+            try:
+                shutil.rmtree(path, ignore_errors=True)
+            finally:
+                lock.release()
+
+
+def _run_search(config, account_id, video_pk, manifest: Dict[str, Any], opts: Dict[str, Any],
+                spec: Dict[str, Any], term: str) -> Dict[str, Any]:
+    """Run one query over cached inputs and store it. Raises on failure (the future carries it)."""
+    from core.vggt_slam import lineage  # noqa: PLC0415
+
+    prefix = blob_prefix(account_id, video_pk)
+    slug = query_slug(term)
+    stages = {s["name"]: s for s in plan(opts, [])}
+    key = f"{account_id}-{video_pk}-{stages['fuse']['fingerprint']}"
+    root = _search_cache_root()
+    cache_dir = os.path.join(root, key)
+    with _cache_lock(key):
+        os.makedirs(cache_dir, exist_ok=True)
+        for name in SEARCH_CORE_STAGES:
+            _download_files(config, prefix, cache_dir, manifest["stages"][name].get("files") or [])
+        os.utime(cache_dir)
+    _prune_search_cache(root, keep=key)
+    work = tempfile.mkdtemp(prefix="query-", dir=cache_dir)
+    try:
+        p = lambda *parts: os.path.join(cache_dir, *parts)  # noqa: E731
+        run_script(lineage.script_path("query_and_visualize.py"),
+                   ["--fused", p("data", "fused_semantic_pointcloud.npz"), "--pt_dir", p("data", "clip_features"),
+                    "--kf_dir", p("data", "keyframes"), "--npz_dir", p("data", "pointclouds"),
+                    "--query", term, "--output_dir", os.path.join(work, "output"),
+                    "--voxel_size", str(opts["voxel_size"]), "--no_visualize"],
+                   cwd=cache_dir, pythonpath=[])
+        out_dir = os.path.join(work, "output", slug)
+        with open(os.path.join(out_dir, "result.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        files = _upload_paths(config, prefix, work, [f"output/{slug}"])
+        with open(os.path.join(out_dir, _SEARCH_SIDECAR), "w", encoding="utf-8") as fh:
+            json.dump({"term": term, "fingerprint": spec["fingerprint"], "files": files,
+                       "voxel_size": opts["voxel_size"], "completed_at": _now()}, fh, indent=1)
+        _upload_paths(config, prefix, work, [f"output/{slug}/{_SEARCH_SIDECAR}"])
+        logger.info("vggt search %r for video %s stored under %s/output/%s", term, video_pk, prefix, slug)
+        return _summarize_search(term, slug, data, manifest, files, cached=False)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        _close_db()
+
+
+def _close_db() -> None:
+    try:
+        from django.db import connection  # noqa: PLC0415
+
+        connection.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _submit_search(config, account_id, video_pk, manifest, opts, spec, term) -> concurrent.futures.Future:
+    """One run per (video, term, reconstruction); concurrent callers share its future."""
+    key = (str(account_id), str(video_pk), spec["fingerprint"])
+    with _search_guard:
+        fut = _search_inflight.get(key)
+        if fut is None or fut.done():
+            fut = _search_pool.submit(_run_search, config, account_id, video_pk, manifest, opts, spec, term)
+            _search_inflight[key] = fut
+            fut.add_done_callback(lambda f, k=key: _search_inflight.pop(k, None))
+        return fut
+
+
+def search(account_id, video_pk, terms: List[str], *, timeout_s: Optional[float] = None,
+           config: Optional[AzureEnvironmentConfig] = None) -> Dict[str, Dict[str, Any]]:
+    """Text search over a video's 3D semantic map. Never raises.
+
+    Returns ``{term: {"state": completed | running | unavailable | failed, ...}}``. ``completed``
+    carries ranked keyframe matches with times (``matches``), counts, the centroid and a fresh
+    ``heatmap_url`` for the best frame. ``running`` means the search continues in the background
+    and its result will be stored; ask again later.
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    try:
+        config = config or AzureEnvironmentConfig.from_settings()
+        manifest = load_manifest(config, account_id, video_pk)
+    except Exception as exc:  # noqa: BLE001
+        return {t: {"term": t, "state": FAILED, "reason": str(exc)[:300]} for t in terms}
+    prefix = blob_prefix(account_id, video_pk)
+    opts = _manifest_options(manifest) if manifest else None
+    deadline = time.monotonic() + (float(_setting("DVSA_VGGT_SEARCH_TIMEOUT_S", 90)) if timeout_s is None
+                                   else timeout_s)
+    pending: Dict[str, concurrent.futures.Future] = {}
+    for term in terms:
+        if not manifest:
+            out[term] = {"term": term, "state": "unavailable", "reason": search_ready(manifest)}
+            continue
+        spec = _search_spec(opts, term)
+        cached = _cached_search(config, prefix, manifest, spec, term)
+        if cached:
+            out[term] = cached
+            continue
+        reason = search_ready(manifest, opts) or unavailable_reason()
+        if reason:
+            out[term] = {"term": term, "state": "unavailable", "reason": reason}
+            continue
+        pending[term] = _submit_search(config, account_id, video_pk, manifest, opts, spec, term)
+    for term, fut in pending.items():
+        try:
+            out[term] = fut.result(timeout=max(0.0, deadline - time.monotonic()))
+        except concurrent.futures.TimeoutError:
+            out[term] = {"term": term, "state": RUNNING,
+                         "reason": "the 3D search is still running; its result will be stored"}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("vggt search %r for video %s failed: %s", term, video_pk, exc)
+            out[term] = {"term": term, "state": FAILED, "reason": str(exc)[:500]}
+    for res in out.values():
+        if res.get("state") == COMPLETED and res.get("matches"):
+            try:
+                from core.azure import blob as azure_blob  # noqa: PLC0415
+
+                res["heatmap_url"] = azure_blob.read_sas_for_blob(
+                    config, f"{prefix}/{res['matches'][0]['heatmap']}", ttl_hours=_sas_hours())
+            except Exception as exc:  # noqa: BLE001
+                logger.info("vggt heatmap url failed: %s", exc)
+    return out
+
+
+def format_search_answer(term: str, res: Dict[str, Any]) -> Optional[str]:
+    """Plain-language answer for one search result, in flight time (no metric scale), or ``None``."""
+    state = res.get("state")
+    if state == RUNNING:
+        return (f"A 3D map search for “{term}” has started for this video; ask again in about a "
+                f"minute to get where it appears.")
+    if state != COMPLETED:
+        return None
+    matches = [m for m in res.get("matches") or [] if m.get("t") is not None]
+    duration = res.get("duration_s")
+    if not matches:
+        return (f"In the 3D semantic map of this video there is no strong visual match for “{term}” "
+                f"in the sampled keyframes.")
+    best = matches[0]
+    others = ", ".join(f"{_frame_label(m)} (≈{m['t']:g} s)" for m in matches[1:3])
+    first = min(matches[:3], key=lambda m: m["t"])
+    text = (f"In the 3D semantic map of this video, “{term}” is clearest in {_frame_label(best)} "
+            f"(≈{best['t']:g} s into the flight)" + (f", followed by {others}" if others else "") + ". ")
+    if duration:
+        text += (f"Its first strong appearance is about {first['t']:g} s from the start of the "
+                 f"{duration:g} s flight, roughly {100 * first['t'] / duration:.0f}% of the way along. ")
+    else:
+        text += f"Its first strong appearance is about {first['t']:g} s from the start. "
+    if res.get("selected_points"):
+        text += f"It matched {res['selected_points']} points of the reconstructed scene. "
+    text += ("Distances in metres need drone telemetry, so the position is given in flight time.")
+    return text
+
+
+def _frame_label(match: Dict[str, Any]) -> str:
+    digits = re.findall(r"\d+", match["frame"])
+    return f"keyframe {int(digits[-1])}" if digits else match["frame"]
+
+
+# --------------------------------------------------------------------------- overview
+_OVERVIEW_MAX_OBJECTS = 6
+
+
+def _stored_searches(config, prefix: str, manifest: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Every search already stored for the video (job queries and chat searches), newest first."""
+    try:
+        blobs = [b for b in _container_client(config).list_blobs(name_starts_with=f"{prefix}/output/")
+                 if b.name.endswith("/result.json")]
+    except Exception as exc:  # noqa: BLE001
+        logger.info("vggt stored searches unavailable: %s", exc)
+        return []
+    blobs.sort(key=lambda b: getattr(b, "last_modified", None) or 0, reverse=True)
+    out = []
+    for blob in blobs[:_OVERVIEW_MAX_OBJECTS]:
+        data = _read_blob_json(config, blob.name)
+        if not data:
+            continue
+        slug = blob.name.rsplit("/", 2)[-2]
+        term = str(data.get("query") or slug.replace("_", " "))
+        out.append(_summarize_search(term, slug, data, manifest, [], cached=True))
+    return out
+
+
+def overview(account_id, video_pk, config: Optional[AzureEnvironmentConfig] = None) -> Optional[Dict[str, Any]]:
+    """A plain-language overview of the video from its stored 3D reconstruction, or ``None``.
+
+    Built only from what is already in storage (manifest summaries and stored searches), so it
+    needs no search index, GPU or model and returns in about a second. ``image_url`` is a fresh
+    read SAS for the orthomosaic when one exists.
+    """
+    try:
+        config = config or AzureEnvironmentConfig.from_settings()
+        manifest = load_manifest(config, account_id, video_pk)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("vggt overview unavailable: %s", exc)
+        return None
+    stages = manifest.get("stages") or {}
+    kf = stages.get("keyframes") or {}
+    if kf.get("status") != COMPLETED:
+        return None
+    kfs = kf.get("summary") or {}
+    occ_stage = stages.get("occupancy") or {}
+    occ = (occ_stage.get("summary") or {}) if occ_stage.get("status") == COMPLETED else {}
+    prefix = blob_prefix(account_id, video_pk)
+
+    parts = []
+    duration, frames = kfs.get("duration_s"), kfs.get("frames")
+    flight = f"This {duration:.0f} s drone flight" if duration else "This drone flight"
+    sentence = f"{flight} was sampled into {frames} keyframes" if frames else f"{flight} was sampled into keyframes"
+    if occ.get("points"):
+        sentence += f" and reconstructed in 3D from about {occ['points'] / 1e6:.1f} million points"
+    parts.append(sentence + ".")
+    free, occupied = occ.get("free_cells"), occ.get("occupied_cells")
+    if free is not None and occupied is not None and free + occupied > 0:
+        share = 100 * occupied / (free + occupied)
+        parts.append(f"Seen from above, about {100 - share:.0f}% of the mapped ground is open and about "
+                     f"{share:.0f}% is taken up by raised structures such as buildings and trees.")
+    located = []
+    for res in _stored_searches(config, prefix, manifest):
+        timed = [m for m in res.get("matches") or [] if m.get("t") is not None]
+        if timed:
+            first = min(timed[:3], key=lambda m: m["t"])
+            where = f"{res['term']} at about {first['t']:g} s"
+            if duration:
+                where += f" ({100 * first['t'] / duration:.0f}% of the way along)"
+            located.append(where)
+    if located:
+        parts.append("Located in the 3D map so far (time into the flight): " + "; ".join(located) + ".")
+    parts.append("Ask about a specific object or place, for example “where is the footbridge?”, "
+                 "to find where it appears in the flight.")
+
+    image_url = None
+    if "output/orthomosaic_approx.png" in (occ_stage.get("files") or []):
+        try:
+            from core.azure import blob as azure_blob  # noqa: PLC0415
+
+            image_url = azure_blob.read_sas_for_blob(config, f"{prefix}/output/orthomosaic_approx.png",
+                                                     ttl_hours=_sas_hours())
+        except Exception as exc:  # noqa: BLE001
+            logger.info("vggt orthomosaic url failed: %s", exc)
+    return {"text": " ".join(parts), "image_url": image_url}

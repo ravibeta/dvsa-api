@@ -1,0 +1,366 @@
+"""Ask about this video must keep working when Azure AI Search is down: answer from the 3D map.
+
+Live symptom (account 5 / video 2): the search service was deleted, every agent timed out and the
+chat answered "no pedestrian overpass is visible" although the frames show one.
+"""
+
+import json
+import os
+import urllib.error
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+from django.test import override_settings
+
+from apps.videos import vggt_slam
+from core.azure import agents as agents_mod
+from core.azure.agents import FoundryAgents, extract_search_phrase, search_service_up
+
+
+# ------------------------------------------------------------------ phrase extraction
+@pytest.mark.parametrize("question,phrase", [
+    ("How far from the start is the pedestrian overpass across the railway track?", "pedestrian overpass"),
+    ("Where is the red car?", "red car"),
+    ("Can you see a footbridge over the tracks", "footbridge"),
+    ("Provide a complete analysis of this drone video: describe the scene.", None),
+    ("How many trucks?", None),
+])
+def test_heuristic_phrase(question, phrase):
+    assert agents_mod._heuristic_phrase(question) == phrase
+
+
+def test_phrase_uses_azure_openai_when_available():
+    cfg = SimpleNamespace(openai_endpoint="https://oai", openai_api_key="k", gpt_deployment="gpt")
+    with mock.patch("apps.observability.llm.AzureOpenAIChatClient.complete", return_value=" 'Pedestrian Overpass'. "):
+        assert extract_search_phrase(cfg, "How far is it?") == "pedestrian overpass"
+    with mock.patch("apps.observability.llm.AzureOpenAIChatClient.complete", return_value="NONE"):
+        assert extract_search_phrase(cfg, "Where is the car?") is None
+
+
+def test_phrase_falls_back_when_openai_is_unreachable():
+    cfg = SimpleNamespace(openai_endpoint="https://oai", openai_api_key="k", gpt_deployment="gpt")
+    with mock.patch("apps.observability.llm.AzureOpenAIChatClient.complete", side_effect=OSError("down")):
+        assert extract_search_phrase(cfg, "Where is the pedestrian overpass?") == "pedestrian overpass"
+    assert extract_search_phrase(SimpleNamespace(), "Where is the pedestrian overpass?") == "pedestrian overpass"
+
+
+# ----------------------------------------------------------------------- health probe
+@pytest.fixture(autouse=True)
+def _fresh_probe_cache():
+    agents_mod._search_probe_cache.clear()
+    yield
+    agents_mod._search_probe_cache.clear()
+
+
+def test_probe_detects_a_deleted_service_and_caches_it():
+    cfg = SimpleNamespace(search_endpoint="https://srch-gone.search.windows.net")
+    with mock.patch("socket.getaddrinfo", side_effect=OSError("getaddrinfo failed")) as dns:
+        assert search_service_up(cfg) is False
+        assert search_service_up(cfg) is False
+    assert dns.call_count == 1
+
+
+def test_probe_counts_http_errors_as_up_and_no_endpoint_as_up():
+    cfg = SimpleNamespace(search_endpoint="https://srch.search.windows.net")
+    err = urllib.error.HTTPError("https://srch", 403, "Forbidden", {}, None)
+    with mock.patch("socket.getaddrinfo"), mock.patch("urllib.request.urlopen", side_effect=err):
+        assert search_service_up(cfg) is True
+    assert search_service_up(SimpleNamespace()) is True
+
+
+# ------------------------------------------------------------------- chat orchestration
+SCENE = {"text": "In the 3D semantic map of this video, “pedestrian overpass” is clearest in keyframe 31.",
+         "image_url": "https://sa/heat.png?sig=x", "state": "completed", "term": "pedestrian overpass"}
+
+
+def _agents(monkeypatch, *, search_up, scene):
+    a = FoundryAgents(SimpleNamespace(chat_agent_name="chat-agent-in-a-team", agent_model="m"))
+    monkeypatch.setattr(type(a), "configured", property(lambda self: True))
+    team = mock.Mock(return_value="TEAM says tracks")
+    for name in ("run_connected_agent", "run_function_tools", "run_analyzer_tools", "run_qwen_agent"):
+        monkeypatch.setattr(a, name, team)
+    monkeypatch.setattr(a, "run_scene_map_agent", lambda *args, **kw: scene)
+    monkeypatch.setattr(agents_mod, "search_service_up", lambda cfg: search_up)
+    monkeypatch.setattr(agents_mod, "_vggt_enabled", lambda: True)
+    monkeypatch.setattr(a, "_agents_client", lambda: nullcontext(mock.MagicMock()))
+    monkeypatch.setattr(a, "_find_agent", lambda client, name: SimpleNamespace(id="chat"))
+    return a, team
+
+
+def test_search_down_answers_from_the_3d_map_without_the_team(monkeypatch):
+    a, team = _agents(monkeypatch, search_up=False, scene=SCENE)
+    media = {}
+    out = a.synthesize_from_chat_agent("How far is the pedestrian overpass?", "5", "2", media=media)
+    assert out == SCENE["text"] and media == {"imageUrl": SCENE["image_url"]}
+    team.assert_not_called()
+
+
+OVERVIEW = {"text": "This 46 s drone flight was sampled into 58 keyframes …", "image_url": "https://sa/ortho.png?sig=x"}
+
+
+def _no_internal_names(text):
+    return all(word not in text.lower() for word in ("search service", "azure", "agent", "index"))
+
+
+def test_search_down_without_a_3d_map_says_so_instead_of_guessing(monkeypatch):
+    a, team = _agents(monkeypatch, search_up=False, scene=None)
+    monkeypatch.setattr(a, "_scene_overview", lambda *x: None)
+    monkeypatch.setattr(a, "_has_scene_map", lambda *x: False)
+    out = a.synthesize_from_chat_agent("How far is the pedestrian overpass?", "5", "2")
+    assert out.startswith("Frame search is unavailable right now.") and "no such" not in out.lower()
+    assert "3D reconstruction (VGGT)" in out and _no_internal_names(out)
+    team.assert_not_called()
+
+
+def test_search_down_overview_answers_analyze_from_the_stored_map(monkeypatch):
+    a, team = _agents(monkeypatch, search_up=False, scene=None)   # Analyze names no object
+    monkeypatch.setattr(a, "_scene_overview", lambda *x: OVERVIEW)
+    media = {}
+    out = a.synthesize_from_chat_agent("Provide a complete analysis of this drone video", "5", "2", media=media)
+    assert out == OVERVIEW["text"] and media == {"imageUrl": OVERVIEW["image_url"]}
+    team.assert_not_called()
+
+
+def test_search_down_with_a_map_but_no_overview_asks_for_an_object(monkeypatch):
+    a, _ = _agents(monkeypatch, search_up=False, scene=None)
+    monkeypatch.setattr(a, "_scene_overview", lambda *x: None)
+    monkeypatch.setattr(a, "_has_scene_map", lambda *x: True)
+    out = a.synthesize_from_chat_agent("Describe it", "5", "2")
+    assert out.startswith("Frame search is unavailable right now. Ask about a specific object")
+    assert _no_internal_names(out)
+
+
+def test_search_down_with_vggt_disabled_is_a_plain_message(monkeypatch):
+    a, team = _agents(monkeypatch, search_up=False, scene=SCENE)
+    monkeypatch.setattr(agents_mod, "_vggt_enabled", lambda: False)
+    assert a.synthesize_from_chat_agent("Where is the bridge?", "5", "2") == "Frame search is unavailable right now."
+    team.assert_not_called()
+
+
+def test_search_up_consolidates_the_3d_map_with_the_team(monkeypatch):
+    a, team = _agents(monkeypatch, search_up=True, scene=SCENE)
+    seen = {}
+    monkeypatch.setattr(a, "_run_agent",
+                        lambda client, agent, content, ex, deadline=None: seen.update(c=content) or "Merged.")
+    media = {}
+    assert a.synthesize_from_chat_agent("How far is the overpass?", "5", "2", media=media) == "Merged."
+    assert "[3D Semantic Map Agent Output]:\n" + SCENE["text"] in seen["c"]
+    assert "TEAM says tracks" in seen["c"] and media["imageUrl"] == SCENE["image_url"]
+
+
+def test_no_video_or_vggt_disabled_keeps_the_old_flow(monkeypatch):
+    a, team = _agents(monkeypatch, search_up=True, scene=SCENE)
+    monkeypatch.setattr(agents_mod, "_vggt_enabled", lambda: False)
+    monkeypatch.setattr(a, "_run_agent", lambda *x, **k: "Team only.")
+    assert a.synthesize_from_chat_agent("q", "5", "2") == "Team only."
+
+
+# ------------------------------------------------------------ re-entrant 3D map search
+class FakeBlob:
+    def __init__(self, store, name):
+        self.store, self.name = store, name
+
+    def exists(self):
+        return self.name in self.store
+
+    def upload_blob(self, data, overwrite=True, content_settings=None):
+        self.store[self.name] = data.read() if hasattr(data, "read") else data
+
+    def download_blob(self):
+        data = self.store[self.name]
+        return mock.Mock(readall=lambda: data, readinto=lambda fh: fh.write(data))
+
+
+class FakeContainer:
+    def __init__(self):
+        self.store = {}
+
+    def get_blob_client(self, name):
+        return FakeBlob(self.store, name)
+
+    def list_blobs(self, name_starts_with=""):
+        return [SimpleNamespace(name=n, last_modified=i) for i, n in enumerate(self.store)
+                if n.startswith(name_starts_with)]
+
+
+PREFIX = "5/images/2/vggt"
+RESULT = {"query": "x", "highlighted": 80, "selected_points": 41, "centroid": [0, 0, 0.5],
+          "guide_frames": ["frame_0031"], "heatmaps": ["rank01_frame_0031.png", "rank02_frame_0039.png",
+                                                       "rank03_frame_0035.png"]}
+
+
+@pytest.fixture
+def store(monkeypatch, tmp_path):
+    container = FakeContainer()
+    opts = {"engine": "onepass", "checkpoint": "facebook/VGGT-1B-Commercial", "fps": 1.25, "max_frames": 60,
+            "voxel_size": 0.02, "precision": "bf16"}
+    stages = {s["name"]: s for s in vggt_slam.plan(opts, ["railway track"])}
+    files = {"keyframes": ["data/keyframes/frame_0001.jpg"], "reconstruct": ["data/pointclouds/frame_0001.npz"],
+             "clip_features": ["data/clip_features/frame_0001_clip.pt"],
+             "fuse": ["data/fused_semantic_pointcloud.npz"],
+             "query:railway_track": ["output/railway_track/result.json"]}
+    manifest = {"state": "completed", "params": {**opts, "queries": ["railway track"]}, "stages": {
+        name: {"status": "completed", "fingerprint": stages[name]["fingerprint"], "files": files.get(name, []),
+               **({"summary": {"interval_s": 0.8, "duration_s": 46.133}} if name == "keyframes" else {})}
+        for name in stages}}
+    container.store[f"{PREFIX}/vggt_slam.json"] = json.dumps(manifest).encode()
+    for rels in files.values():
+        for rel in rels:
+            container.store[f"{PREFIX}/{rel}"] = b"x"
+    container.store[f"{PREFIX}/output/railway_track/result.json"] = json.dumps(RESULT).encode()
+    monkeypatch.setattr(vggt_slam, "_container_client", lambda cfg: container)
+    monkeypatch.setattr(vggt_slam, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(vggt_slam, "_search_cache_root", lambda: str(tmp_path / "cache"))
+    monkeypatch.setattr("core.azure.blob.read_sas_for_blob", lambda cfg, name, **kw: f"https://sa/{name}?sig=x")
+    runs = []
+
+    def fake_run_script(script, args, *, cwd, pythonpath):
+        runs.append(args)
+        term = args[args.index("--query") + 1]
+        out = os.path.join(args[args.index("--output_dir") + 1], vggt_slam.query_slug(term))
+        os.makedirs(os.path.join(out, "heatmaps"), exist_ok=True)
+        with open(os.path.join(out, "result.json"), "w", encoding="utf-8") as fh:
+            json.dump({**RESULT, "query": term}, fh)
+        # inputs were restored into the cache before the script ran
+        assert os.path.isfile(os.path.join(cwd, "data", "fused_semantic_pointcloud.npz"))
+        return "ok"
+
+    monkeypatch.setattr(vggt_slam, "run_script", fake_run_script)
+    return SimpleNamespace(container=container, runs=runs, config=mock.Mock(input_container="input"))
+
+
+def test_job_query_is_served_from_storage_without_running_anything(store):
+    out = vggt_slam.search("5", 2, ["railway track"], config=store.config)["railway track"]
+    assert out["state"] == "completed" and out["cached"] is True and store.runs == []
+    assert [m["t"] for m in out["matches"]] == [24.0, 30.4, 27.2]
+    assert out["heatmap_url"].endswith("output/railway_track/heatmaps/rank01_frame_0031.png?sig=x")
+
+
+def test_new_term_runs_once_then_is_cached_with_a_sidecar(store):
+    first = vggt_slam.search("5", 2, ["pedestrian overpass"], config=store.config)["pedestrian overpass"]
+    assert first["state"] == "completed" and first["cached"] is False and len(store.runs) == 1
+    side = json.loads(store.container.store[f"{PREFIX}/output/pedestrian_overpass/query.json"])
+    assert side["term"] == "pedestrian overpass" and side["fingerprint"]
+    again = vggt_slam.search("5", 2, ["pedestrian overpass"], config=store.config)["pedestrian overpass"]
+    assert again["cached"] is True and len(store.runs) == 1
+
+
+def test_stored_results_are_served_even_when_the_gpu_stack_is_missing(store, monkeypatch):
+    monkeypatch.setattr(vggt_slam, "unavailable_reason", lambda: "open3d is not installed")
+    res = vggt_slam.search("5", 2, ["railway track", "bus stop"], config=store.config)
+    assert res["railway track"]["state"] == "completed"
+    assert res["bus stop"] == {"term": "bus stop", "state": "unavailable", "reason": "open3d is not installed"}
+
+
+def test_slow_search_reports_running_and_still_stores_its_result(store, monkeypatch):
+    import threading
+
+    gate = threading.Event()
+    real = vggt_slam.run_script
+    monkeypatch.setattr(vggt_slam, "run_script", lambda *a, **k: (gate.wait(5), real(*a, **k))[1])
+    res = vggt_slam.search("5", 2, ["level crossing"], timeout_s=0.05, config=store.config)["level crossing"]
+    assert res["state"] == "running"
+    gate.set()
+    for fut in list(vggt_slam._search_inflight.values()):
+        fut.result(timeout=5)
+    assert f"{PREFIX}/output/level_crossing/result.json" in store.container.store
+
+
+def test_no_reconstruction_is_unavailable(store):
+    del store.container.store[f"{PREFIX}/vggt_slam.json"]
+    out = vggt_slam.search("5", 2, ["car"], config=store.config)["car"]
+    assert out["state"] == "unavailable" and "no 3D reconstruction" in out["reason"]
+
+
+def test_answer_is_given_in_flight_time():
+    res = {"state": "completed", "duration_s": 46.133, "selected_points": 41,
+           "matches": [{"frame": "frame_0031", "t": 24.0}, {"frame": "frame_0039", "t": 30.4},
+                       {"frame": "frame_0035", "t": 27.2}]}
+    text = vggt_slam.format_search_answer("pedestrian overpass", res)
+    assert "keyframe 31 (≈24 s into the flight)" in text and "keyframe 39 (≈30.4 s)" in text
+    assert "about 24 s from the start of the 46.133 s flight, roughly 52% of the way along" in text
+    assert "metres need drone telemetry" in text
+    assert "ask again" in vggt_slam.format_search_answer("x", {"state": "running"})
+    assert vggt_slam.format_search_answer("x", {"state": "unavailable"}) is None
+
+
+# ------------------------------------------------------------------ PUT with search terms
+@pytest.mark.django_db
+class TestPutWithQueries:
+    URL = "/api/v1/videos/vggt-slam/"
+
+    @pytest.fixture
+    def client(self):
+        from rest_framework.test import APIClient
+
+        from apps.users.models import User
+
+        c = APIClient()
+        c.force_authenticate(User.objects.create_user(email="q@example.com", password="pw-123456"))
+        return c
+
+    @pytest.fixture
+    def video(self):
+        from apps.videos.models import VideoEntity
+
+        e = VideoEntity()
+        e.create_video(account_id="5", sas_url="https://sadronevideo.blob.core.windows.net/input/5/v.mp4")
+        return e
+
+    def test_answers_inline_without_starting_a_job(self, client, video, store, monkeypatch):
+        monkeypatch.setattr(vggt_slam, "blob_prefix", lambda a, v: PREFIX)
+        monkeypatch.setattr(vggt_slam.AzureEnvironmentConfig, "from_settings", classmethod(lambda cls: store.config))
+        with override_settings(VGGT_ALLOWED="true"), mock.patch.object(vggt_slam, "start_job") as start:
+            res = client.put(self.URL, {"account_id": "5", "video_id": video.pk,
+                                        "queries": ["railway track", "pedestrian overpass"]}, format="json")
+        assert res.status_code == 200, res.content
+        body = res.json()
+        assert set(body["queries"]) == {"railway track", "pedestrian overpass"}
+        assert body["queries"]["railway track"]["matches"][0]["frame"] == "frame_0031"
+        start.assert_not_called()
+
+    def test_other_voxel_size_or_no_reconstruction_runs_the_job(self, client, video, store, monkeypatch):
+        monkeypatch.setattr(vggt_slam, "blob_prefix", lambda a, v: PREFIX)
+        monkeypatch.setattr(vggt_slam.AzureEnvironmentConfig, "from_settings", classmethod(lambda cls: store.config))
+        with override_settings(VGGT_ALLOWED="true"), \
+                mock.patch.object(vggt_slam, "start_job", return_value={"state": "queued"}) as start:
+            res = client.put(self.URL, {"account_id": "5", "video_id": video.pk, "voxel_size": 0.004,
+                                        "queries": ["car"]}, format="json")
+            assert res.status_code == 202 and start.called
+            del store.container.store[f"{PREFIX}/vggt_slam.json"]
+            res = client.put(self.URL, {"account_id": "5", "video_id": video.pk, "queries": ["car"]}, format="json")
+            assert res.status_code == 202 and start.call_count == 2
+
+
+# ---------------------------------------------------------------------------- overview
+def _with_occupancy(store):
+    key = f"{PREFIX}/vggt_slam.json"
+    manifest = json.loads(store.container.store[key])
+    manifest["stages"]["occupancy"].update(
+        files=["output/orthomosaic_approx.png"],
+        summary={"points": 5513052, "free_cells": 165527, "occupied_cells": 12006, "unknown_cells": 172926})
+    store.container.store[key] = json.dumps(manifest).encode()
+
+
+def test_overview_is_built_from_storage_only(store):
+    _with_occupancy(store)
+    store.container.store[f"{PREFIX}/output/railway_track/result.json"] = json.dumps(
+        {**RESULT, "query": "railway track"}).encode()
+    store.container.store[f"{PREFIX}/output/pedestrian_overpass/result.json"] = json.dumps(
+        {**RESULT, "query": "pedestrian overpass", "heatmaps": ["rank01_frame_0015.png"]}).encode()
+    out = vggt_slam.overview("5", 2, config=store.config)
+    text = out["text"]
+    assert text.startswith("This 46 s drone flight was sampled into")
+    assert "about 5.5 million points" in text and "about 93% of the mapped ground is open" in text
+    assert "pedestrian overpass at about 11.2 s (24% of the way along)" in text
+    assert "railway track at about 24 s (52% of the way along)" in text
+    assert out["image_url"].endswith("output/orthomosaic_approx.png?sig=x")
+    assert store.runs == []                                      # nothing was computed
+    assert _no_internal_names(text)
+
+
+def test_overview_needs_a_reconstruction(store):
+    del store.container.store[f"{PREFIX}/vggt_slam.json"]
+    assert vggt_slam.overview("5", 2, config=store.config) is None
