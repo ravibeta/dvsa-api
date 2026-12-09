@@ -322,7 +322,7 @@ def test_chat_api_view_passes_video_id_through(monkeypatch):
     captured = {}
 
     class FakeEnv:
-        def ask(self, query_text, account_id, video_id=None):
+        def ask(self, query_text, account_id, video_id=None, media=None):
             captured["query_text"] = query_text
             captured["account_id"] = account_id
             captured["video_id"] = video_id

@@ -22,6 +22,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import logging
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional
 
@@ -40,6 +41,113 @@ _TOOL_CALL_POOL = concurrent.futures.ThreadPoolExecutor(
 # Runs the Qwen vision agent alongside the other team members (see
 # synthesize_from_chat_agent); a separate pool so tool calls can't starve it.
 _QWEN_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="qwen-agent")
+# Runs the 3D semantic map search (apps.videos.vggt_slam) alongside the team.
+_SCENE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="scene-map")
+
+# Azure AI Search health: probed once per _SEARCH_PROBE_TTL so a deleted / unreachable
+# service is detected in seconds instead of after every agent run times out.
+_SEARCH_PROBE_TIMEOUT_SECONDS = 3
+_SEARCH_PROBE_TTL_SECONDS = 60
+_search_probe_cache: Dict[str, Any] = {}
+
+# User-facing replies when frame search is down. They never name internal services.
+_SEARCH_DOWN_MESSAGE = "Frame search is unavailable right now."
+_SEARCH_DOWN_NO_MAP_MESSAGE = (
+    "Frame search is unavailable right now. Run a 3D reconstruction for this video in the "
+    "“3D reconstruction (VGGT)” panel to get answers from its 3D map."
+)
+_SEARCH_DOWN_ASK_OBJECT_MESSAGE = (
+    "Frame search is unavailable right now. Ask about a specific object or place, for example "
+    "“where is the footbridge?”, to get an answer from this video's 3D map."
+)
+
+_PHRASE_STOPWORDS = {
+    "a", "an", "the", "is", "are", "was", "were", "be", "how", "far", "what", "where", "when", "which",
+    "who", "why", "does", "do", "did", "can", "could", "you", "i", "me", "show", "find", "see", "there",
+    "any", "this", "that", "video", "drone", "flight", "start", "from", "of", "in", "on", "at", "to",
+    "many", "much", "long", "near", "first", "appear", "appears", "visible", "located", "it", "its",
+}
+# Words that end the object phrase: "the pedestrian overpass | across the railway track".
+_PHRASE_BOUNDARY = re.compile(
+    r"\s(?:across|over|under|along|near|next|beside|by|in|on|at|from|to|with|of|between|behind)\s")
+
+
+def search_service_up(config) -> bool:
+    """Whether the Azure AI Search endpoint answers (any HTTP status counts as up).
+
+    Without an endpoint there is nothing to probe and the existing flow is kept as is.
+    """
+    import socket  # noqa: PLC0415
+    import urllib.error  # noqa: PLC0415
+    import urllib.request  # noqa: PLC0415
+    from urllib.parse import urlparse  # noqa: PLC0415
+
+    endpoint = getattr(config, "search_endpoint", None)
+    if not endpoint:
+        return True
+    hit = _search_probe_cache.get(endpoint)
+    if hit and time.monotonic() - hit[0] < _SEARCH_PROBE_TTL_SECONDS:
+        return hit[1]
+    up = True
+    try:
+        socket.getaddrinfo(urlparse(endpoint).hostname, 443)
+        urllib.request.urlopen(endpoint, timeout=_SEARCH_PROBE_TIMEOUT_SECONDS)  # noqa: S310
+    except urllib.error.HTTPError:
+        up = True              # the service answered (401/403/404 are fine)
+    except Exception as exc:  # noqa: BLE001 - DNS failure, refused, timeout
+        logger.warning("Azure AI Search at %s is unreachable: %s", endpoint, exc)
+        up = False
+    _search_probe_cache[endpoint] = (time.monotonic(), up)
+    return up
+
+
+def _vggt_enabled() -> bool:
+    try:
+        from apps.videos import vggt_slam  # noqa: PLC0415
+
+        return vggt_slam.allowed()
+    except Exception:  # noqa: BLE001 - no Django app context
+        return False
+
+
+def _heuristic_phrase(query_text: str) -> Optional[str]:
+    """The object phrase of a question without a model, e.g. 'pedestrian overpass'."""
+    text = re.sub(r"[^a-z0-9\s'-]", " ", (query_text or "").lower())
+    m = re.search(r"\b(?:is|are|was|were|find|see|show|locate|of)\s+(?:the|a|an|any)\s+(.+)", text)
+    if not m:
+        return None  # no named object ("summarise the video", "how many trucks")
+    head = _PHRASE_BOUNDARY.split(" " + m.group(1) + " ")[0]
+    words = [w for w in head.split() if w not in _PHRASE_STOPWORDS]
+    return " ".join(words[:4]) or None
+
+
+def extract_search_phrase(config, query_text: str) -> Optional[str]:
+    """The visual object/place the question asks about (1-4 words), or ``None`` if there is none.
+
+    Uses the Azure OpenAI deployment when reachable, else a keyword heuristic.
+    """
+    try:
+        from apps.observability.llm import AzureOpenAIChatClient  # noqa: PLC0415
+
+        client = AzureOpenAIChatClient(
+            getattr(config, "openai_endpoint", None), getattr(config, "openai_api_key", None),
+            getattr(config, "gpt_deployment", None),
+            api_version=getattr(config, "openai_api_version", "2024-06-01"),
+            temperature=0.0, max_tokens=16, timeout=8.0)
+        reply = client.complete(
+            f"Question: {query_text}",
+            system=("From a question about aerial drone footage, return only the visual object or "
+                    "place to look for, as 1 to 4 lowercase words without articles (for example "
+                    "'pedestrian overpass'). Reply NONE if the question names no object."))
+        phrase = re.sub(r"[^a-z0-9\s-]", " ", (reply or "").lower()).strip()
+        phrase = " ".join(phrase.split()[:4])
+        if phrase and phrase != "none":
+            return phrase
+        if phrase == "none":
+            return None
+    except Exception as exc:  # noqa: BLE001 - not configured / unreachable
+        logger.info("search phrase extraction via Azure OpenAI unavailable: %s", exc)
+    return _heuristic_phrase(query_text)
 
 
 def _close_thread_db_connections() -> None:
@@ -100,6 +208,58 @@ def _source_text(value: Optional[str]) -> Optional[str]:
     """A team member's output, or None when it produced nothing usable."""
     text = (value or "").strip()
     return None if text.lower() in ("", "none", "null") else text
+
+
+def _describe_vision_json(obj) -> Optional[str]:
+    """One sentence for an Azure AI Vision description dict; None for anything else."""
+    if not isinstance(obj, dict) or not ({"caption", "tags", "dense_captions"} & set(obj)):
+        return None
+    caption = str(obj.get("caption") or "").strip()
+    seen = {caption.lower()}
+    details = []
+    for d in obj.get("dense_captions") or []:
+        d = str(d).strip()
+        if d and d.lower() not in seen:
+            seen.add(d.lower())
+            details.append(d)
+    objects = [str(o) for o in obj.get("objects") or [] if str(o).strip()]
+    parts = []
+    if caption:
+        parts.append(f"A frame shows {caption}.")
+    if details:
+        parts.append("Details include " + "; ".join(details[:6]) + ".")
+    if objects:
+        parts.append("Detected objects: " + ", ".join(dict.fromkeys(objects)) + ".")
+    elif obj.get("tags"):
+        parts.append("Tags: " + ", ".join(str(t) for t in list(obj["tags"])[:10]) + ".")
+    return " ".join(parts) or None
+
+
+def _readable_evidence(text: str) -> str:
+    """Prose stays as is; embedded JSON (raw tool output) becomes sentences or is dropped.
+
+    The tool agent returns Azure AI Vision's description JSON verbatim; when the
+    consolidator cannot run, that JSON must not be shown to the user as-is.
+    """
+    decoder = json.JSONDecoder()
+    out, i = [], 0
+    while i < len(text):
+        start = text.find("{", i)
+        if start == -1:
+            out.append(text[i:])
+            break
+        out.append(text[i:start])
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except ValueError:
+            out.append("{")
+            i = start + 1
+            continue
+        sentence = _describe_vision_json(obj)
+        if sentence:
+            out.append(sentence)
+        i = end
+    return re.sub(r"[ \t]+\n", "\n", "".join(out)).strip()
 
 
 _CONSOLIDATION_PREAMBLE = (
@@ -656,8 +816,15 @@ class FoundryAgents:
             f"[Connected Agent Output]:\n{delegated}\n"
         )
 
-    def synthesize_from_chat_agent(self, query_text, account_id, video_id=None) -> str:
+    def synthesize_from_chat_agent(self, query_text, account_id, video_id=None, media=None) -> str:
         """Consolidate the connected team's output into a smooth narrative.
+
+        A video with a finished 3D reconstruction (``/vggt-slam``) also gets a 3D semantic map
+        source: the question's object phrase is searched in the stored map. When Azure AI Search
+        is unreachable the team (which depends on it) is skipped and that 3D answer is returned
+        as is, straight from blob storage; without one an honest "search unavailable" message is
+        returned instead of a guess. ``media`` (a dict) receives ``imageUrl`` for the best
+        matching heatmap when there is one.
 
         Runs all three real team members — the native AI Search knowledge
         agent (vector search + automatic query decomposition over every
@@ -679,6 +846,26 @@ class FoundryAgents:
         # The team may only use the budget up to here; the rest is reserved for
         # the consolidation run so it is never starved.
         team_deadline = deadline - min(_CONSOLIDATION_RESERVE_SECONDS, _CHAT_TURN_MAX_SECONDS / 2)
+        use_scene = bool(video_id) and str(video_id).isdigit() and _vggt_enabled()
+
+        if not search_service_up(self.config):
+            # Every team member depends on Azure AI Search; don't wait on them. Answer from the
+            # stored 3D map: the object the question names, else an overview of the video,
+            # else an accurate (service-agnostic) message.
+            if not use_scene:  # no video, or 3D reconstruction is not enabled on this deployment
+                return _SEARCH_DOWN_MESSAGE
+            answer = self._collect_scene(
+                _SCENE_POOL.submit(self._run_scene_in_thread, query_text, account_id, video_id, deadline),
+                deadline) or self._scene_overview(account_id, video_id)
+            if not answer:
+                return (_SEARCH_DOWN_ASK_OBJECT_MESSAGE if self._has_scene_map(account_id, video_id)
+                        else _SEARCH_DOWN_NO_MAP_MESSAGE)
+            if media is not None and answer.get("image_url"):
+                media["imageUrl"] = answer["image_url"]
+            return answer["text"]
+
+        scene_future = (_SCENE_POOL.submit(self._run_scene_in_thread, query_text, account_id,
+                                           video_id, team_deadline) if use_scene else None)
         # Qwen only needs the selected frames, not the other agents' results,
         # so it runs in parallel with them instead of being starved by them.
         qwen_future = _QWEN_POOL.submit(self._run_qwen_in_thread, query_text, account_id,
@@ -698,12 +885,16 @@ class FoundryAgents:
             logger.warning("synthesize_from_chat_agent: skipping run_analyzer_tools, budget exhausted")
 
         qwen = self._collect_qwen(qwen_future, team_deadline)
+        scene = self._collect_scene(scene_future, team_deadline)
+        if scene and media is not None and scene.get("image_url"):
+            media["imageUrl"] = scene["image_url"]
 
         sources = (
             ("Knowledge Search Agent", _source_text(search)),
             ("Connected Function Agent", _source_text(functions)),
             ("Tool Agent", _source_text(analyzer)),
             ("Qwen Vision Agent", _source_text(qwen)),
+            ("3D Semantic Map Agent", _source_text(scene and scene.get("text"))),
         )
         synthesis = f"[User]: {query_text}\n\n" + "".join(
             f"[{label} Output]:\n{text or 'unavailable (no evidence was returned)'}\n\n"
@@ -753,6 +944,71 @@ class FoundryAgents:
             return self._plain_summary(query_text, sources)
         return answer
 
+    def run_scene_map_agent(self, query_text, account_id, video_id, deadline=None) -> Optional[Dict[str, Any]]:
+        """Search the video's stored 3D semantic map for the question's object phrase.
+
+        Returns ``{"text", "image_url", "state", "term"}`` or ``None`` when the question names no
+        object, the video has no reconstruction, or the search failed. Needs neither Azure AI
+        Search nor the agents: stored results are read from blob storage, a new term is run by
+        :func:`apps.videos.vggt_slam.search` (and keeps running past ``deadline`` to be stored).
+        """
+        from apps.videos import vggt_slam  # noqa: PLC0415
+
+        phrase = extract_search_phrase(self.config, query_text)
+        if not phrase:
+            return None
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic() - 1.0)
+        res = vggt_slam.search(str(account_id), int(video_id), [phrase], timeout_s=remaining)[phrase]
+        text = vggt_slam.format_search_answer(phrase, res)
+        if not text:
+            logger.info("3D map search for %r unavailable: %s", phrase, res.get("reason"))
+            return None
+        return {"text": text, "image_url": res.get("heatmap_url"), "state": res.get("state"), "term": phrase}
+
+    @staticmethod
+    def _scene_overview(account_id, video_id) -> Optional[Dict[str, Any]]:
+        """Overview of the video from its stored 3D map (no object named, frame search down)."""
+        try:
+            from apps.videos import vggt_slam  # noqa: PLC0415
+
+            return vggt_slam.overview(str(account_id), int(video_id))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("3D map overview failed: %s", exc)
+            return None
+
+    @staticmethod
+    def _has_scene_map(account_id, video_id) -> bool:
+        try:
+            from apps.videos import vggt_slam  # noqa: PLC0415
+
+            cfg = vggt_slam.AzureEnvironmentConfig.from_settings()
+            return vggt_slam.search_ready(vggt_slam.load_manifest(cfg, str(account_id), int(video_id))) is None
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _run_scene_in_thread(self, query_text, account_id, video_id, deadline) -> Optional[Dict[str, Any]]:
+        try:
+            return self.run_scene_map_agent(query_text, account_id, video_id, deadline=deadline)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("run_scene_map_agent failed: %s", exc)
+            return None
+        finally:
+            _close_thread_db_connections()
+
+    @staticmethod
+    def _collect_scene(future, deadline) -> Optional[Dict[str, Any]]:
+        """The 3D map answer once its run settles (never past ``deadline``)."""
+        if future is None:
+            return None
+        try:
+            return future.result(timeout=max(0.0, deadline - time.monotonic()))
+        except concurrent.futures.TimeoutError:
+            logger.warning("synthesize_from_chat_agent: 3D map search still running at the deadline")
+            return None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("run_scene_map_agent failed: %s", exc)
+            return None
+
     def _run_qwen_in_thread(self, query_text, account_id, video_id, deadline) -> Optional[str]:
         try:
             return self.run_qwen_agent(query_text, account_id, video_id, deadline=deadline)
@@ -778,8 +1034,8 @@ class FoundryAgents:
     @staticmethod
     def _plain_summary(query_text, sources) -> str:
         """Readable fallback when the consolidator could not run: what each
-        agent that answered reported, verbatim, without internal labels."""
-        parts = [text for _label, text in sources if text]
+        agent that answered reported, without internal labels or raw tool JSON."""
+        parts = [p for p in (_readable_evidence(text) for _label, text in sources if text) if p]
         if not parts:
             return ("I could not get an answer to that question. Please try again.")
         return ("I could not finish writing up the full analysis in time; here is "

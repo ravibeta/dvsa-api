@@ -163,3 +163,32 @@ def test_qwen_failure_or_slowness_never_blocks_the_consolidated_answer(monkeypat
     start = time.monotonic()
     agents.synthesize_from_chat_agent("q", "5", "2")
     assert time.monotonic() - start < 2.5 and "LATE_QWEN_ANSWER" not in seen["content"]
+
+
+# --- raw tool JSON never reaches the user (console "Analyze video" symptom) ---
+_VISION_JSON = (
+    '{"caption": "a train tracks and buildings", "tags": ["outdoor", "aerial photography", "grass"], '
+    '"objects": [], "dense_captions": ["a train tracks and buildings", "a aerial view of a warehouse", '
+    '"an aerial view of a garden"]}'
+)
+
+
+def test_plain_summary_turns_vision_json_into_sentences(monkeypatch):
+    agents = _team(monkeypatch, functions="The video depicts an urban scene with train tracks.",
+                   analyzer=_VISION_JSON)
+    monkeypatch.setattr(agents, "_run_agent", lambda *a, **k: None)
+    out = agents.synthesize_from_chat_agent("Analyze", "5", "2")
+    assert "{" not in out and '"caption"' not in out and "dense_captions" not in out
+    assert "The video depicts an urban scene with train tracks." in out
+    assert "A frame shows a train tracks and buildings." in out
+    assert "a aerial view of a warehouse" in out
+    assert out.count("a train tracks and buildings") == 1   # caption not repeated from dense captions
+
+
+def test_readable_evidence_keeps_prose_and_drops_unknown_json():
+    from core.azure.agents import _readable_evidence
+
+    assert _readable_evidence("Two bridges {not json} here.") == "Two bridges {not json} here."
+    assert _readable_evidence('Summary. {"foo": 1} Done.') == "Summary.  Done."
+    mixed = "Narrative text. " + _VISION_JSON
+    assert _readable_evidence(mixed).startswith("Narrative text. A frame shows a train tracks")

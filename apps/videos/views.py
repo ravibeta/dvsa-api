@@ -441,9 +441,10 @@ class ChatAPIView(APIView):
             env = create_session_azure_environment(
                 f"account-{account_id}", user_id=request.user.pk
             )
+            media = {}
             answer = env.ask(query_text, str(account_id),
-                              video_id=str(video_id) if video_id else None)
-            return Response({"text": answer, "imageUrl": None, "downloadUrl": None},
+                              video_id=str(video_id) if video_id else None, media=media)
+            return Response({"text": answer, "imageUrl": media.get("imageUrl"), "downloadUrl": None},
                              status=status.HTTP_200_OK)
         except Exception as exc:  # noqa: BLE001
             logger.exception("chat failed")
@@ -951,14 +952,18 @@ class VggtSlamAPIView(APIView):
 
         account_id = str(account_id)
         body = {"account_id": account_id, "video_pk": entity.pk}
+        force = _truthy(data.get("force"))
+        if queries and not force:
+            searched = self._search(account_id, entity.pk, voxel_size, queries, body)
+            if searched is not None:
+                return searched
         reason = vggt_slam.unavailable_reason()
         if reason:
             return Response({**body, "state": vggt_slam.FAILED, "unavailable": True, "reason": reason},
                             status=status.HTTP_503_SERVICE_UNAVAILABLE)
         try:
             result = vggt_slam.start_job(account_id, entity.pk, entity.sas_url, voxel_size=voxel_size,
-                                         queries=queries, force=_truthy(data.get("force")),
-                                         wait=_truthy(data.get("wait")))
+                                         queries=queries, force=force, wait=_truthy(data.get("wait")))
         except Exception as exc:  # noqa: BLE001
             logger.exception("vggt-slam request failed")
             return Response({"error": str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -972,6 +977,36 @@ class VggtSlamAPIView(APIView):
                     else status.HTTP_500_INTERNAL_SERVER_ERROR)
             return Response(body, status=code)
         return Response(body, status=status.HTTP_202_ACCEPTED)
+
+    @staticmethod
+    def _search(account_id, video_pk, voxel_size, queries, body):
+        """Answer ``queries`` straight from a finished reconstruction, or ``None`` to run the job.
+
+        Re-entrant: it never takes the per-video job lock and does not need Azure AI Search.
+        Stored results come back even when the GPU stack is missing; new terms run now and are
+        stored. ``200`` when every term finished, ``202`` while one still runs, ``503`` when no
+        term could be served.
+        """
+        from . import vggt_slam
+
+        try:
+            config = vggt_slam.AzureEnvironmentConfig.from_settings()
+            manifest = vggt_slam.load_manifest(config, account_id, video_pk)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("vggt-slam search lookup failed: %s", exc)
+            return None
+        if vggt_slam.search_ready(manifest):
+            return None
+        stored_voxel = (manifest.get("params") or {}).get("voxel_size")
+        if voxel_size is not None and stored_voxel is not None and float(voxel_size) != float(stored_voxel):
+            return None  # a different reconstruction was asked for: run the job
+        results = vggt_slam.search(account_id, video_pk, queries, config=config)
+        states = {r.get("state") for r in results.values()}
+        payload = {**body, **vggt_slam.status(account_id, video_pk, config), "queries": results}
+        if states <= {"unavailable", vggt_slam.FAILED} and "unavailable" in states:
+            return Response({**payload, "unavailable": True}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        code = status.HTTP_202_ACCEPTED if vggt_slam.RUNNING in states else status.HTTP_200_OK
+        return Response(payload, status=code)
 
     def get(self, request, pk=None, format=None):
         data = request.query_params
