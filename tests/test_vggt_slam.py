@@ -156,6 +156,45 @@ def test_occupancy_vectorised_rule_matches_original_loop():
     assert got == expected
 
 
+def test_camera_centres_from_extrinsics():
+    rec = _load_script("reconstruct_onepass.py")
+    rng = np.random.default_rng(2)
+    centres = rng.normal(size=(5, 3))
+    ext = []
+    for c in centres:                                  # random rotation, t = -R C (camera-from-world)
+        q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        ext.append(np.c_[q, -q @ c])
+    assert np.allclose(rec.camera_centers(np.array(ext)), centres)
+
+
+@pytest.mark.parametrize("plane", [[0.0, 0.0, 1.0, -0.55], [0.0, 0.0, -1.0, 0.55]])
+def test_flight_path_lands_on_the_ground_point_below_each_camera(plane):
+    occ = _load_script("occupancy_from_pointclouds.py")
+    # Nadir flight in VGGT's frame (+Z towards the ground at z = 0.55); cameras at z = 0, ground below them.
+    cams = np.array([[-0.4, -0.2, 0.0], [0.0, 0.1, 0.02], [0.4, 0.3, -0.01]])
+    below = cams.copy()
+    below[:, 2] = 0.55
+    rng = np.random.default_rng(3)
+    ground = np.c_[rng.uniform(-1, 1, 500), rng.uniform(-1, 1, 500), np.full(500, 0.55)]
+    aligned = occ.align_to_ground(ground, np.array(plane))
+    min_xy, cell = aligned[:, :2].min(axis=0), 0.01
+    px = occ.camera_pixels(cams, np.array(plane), min_xy, cell)
+    expected = (occ.align_to_ground(below, np.array(plane))[:, :2] - min_xy) / cell
+    assert np.allclose(px, expected)
+    assert occ.align_to_ground(cams, np.array(plane))[:, 2].min() > 0.5   # cameras are above the ground
+
+
+def test_draw_trajectory_white_line_and_coloured_ends():
+    occ = _load_script("occupancy_from_pointclouds.py")
+    ortho = np.zeros((600, 600, 3), np.uint8)
+    out = occ.draw_trajectory(ortho, np.array([[50.0, 300.0], [300.0, 300.0], [550.0, 300.0]]))
+    assert ortho.max() == 0                             # the plain orthomosaic is untouched
+    assert tuple(out[300, 175]) == (255, 255, 255) and tuple(out[300, 425]) == (255, 255, 255)
+    assert tuple(out[300, 50]) == (0, 200, 0)           # start: green
+    assert tuple(out[300, 550]) == (220, 0, 0)          # end: red
+    assert out[100, 300].max() == 0
+
+
 # ------------------------------------------------------------------------- stage plan
 class TestPlan:
     def opts(self, **kw):
@@ -225,8 +264,9 @@ class FakeContainer:
 STAGE_FILES = {
     "keyframes": ["data/keyframes/frame_0001.jpg"],
     "reconstruct_onepass.py": ["data/pointclouds/frame_0001.npz"],
-    "occupancy_from_pointclouds.py": ["output/orthomosaic_approx.png", "output/occupancy_grid.png",
-                                      "output/scene_aligned.ply", "output/occupancy.json"],
+    "occupancy_from_pointclouds.py": ["output/orthomosaic_approx.png", "output/orthomosaic_approx_trajectory.png",
+                                      "output/occupancy_grid.png", "output/scene_aligned.ply",
+                                      "output/occupancy.json"],
     "extract_dense_clip.py": ["data/clip_features/frame_0001_clip.pt"],
     "lift_and_fuse.py": ["data/fused_semantic_pointcloud.npz"],
     "navigation_pipeline.py": ["data/navigation/occupancy_grid.npz", "data/navigation/navigation.json"],
@@ -323,7 +363,7 @@ class TestRunJob:
         assert job.ran() == self.ALL + ["query_and_visualize.py"]
         m = job.manifest()
         assert m["state"] == "completed" and m["params"]["voxel_size"] == 0.004
-        assert m["upstream"]["vggt"]["commit"] == "aaa" and m["lineage"]["scripts_version"] == "dvsa-1"
+        assert m["upstream"]["vggt"]["commit"] == "aaa" and m["lineage"]["scripts_version"] == "dvsa-2"
         assert all(s["status"] == "completed" for s in m["stages"].values())
         keys = set(job.container.store)
         for rel in ("data/keyframes/frame_0001.jpg", "data/pointclouds/frame_0001.npz",
@@ -333,6 +373,7 @@ class TestRunJob:
             assert f"5/images/17/vggt/{rel}" in keys
         assert "output/railway_track/result.json" in out["urls"]
         assert "data/fused_semantic_pointcloud.npz" in out["urls"]
+        assert "output/orthomosaic_approx_trajectory.png" in out["urls"]
 
     def test_voxel_size_plumbed_to_every_stage_that_uses_it(self, job):
         job.run(queries=["car"], voxel_size=0.004)

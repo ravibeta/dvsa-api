@@ -1,4 +1,4 @@
-# Pipeline script lineage (scripts version `dvsa-1`)
+# Pipeline script lineage (scripts version `dvsa-2`)
 
 Every script used by `/api/v1/videos/vggt-slam/`, where it came from, and what dvsa-api
 changed. The machine-readable copy is `core/vggt_slam/lineage.py`; each job records the upstream
@@ -56,6 +56,7 @@ Origin: the owner's `export_vggt_to_semantic_slam.py`, sha256 `0d0cedd328a320946
 2. bfloat16 autocast runs on CUDA only (fp16 before Ampere).
 3. Writes `reconstruction.json`.
 4. `--precision bf16` is the default on CUDA: it keeps the aggregator in bfloat16 and drops the unused depth and track heads. With fp32 weights, 58 frames peaked at 9.4 GiB on an 8 GiB GPU, and Windows spilled into shared memory (400 s). In bf16 the pass takes 21 s at 5.5 GiB, with points within 0.12% of the fp32 run.
+5. (dvsa-2) Writes `cameras.json`: each keyframe's camera centre in VGGT's world frame (`C = -R^T t` from the camera head's pose encoding).
 
 ### `occupancy_from_pointclouds.py`
 Origin: the owner's `video_to_occupancy.py`, sha256 `29daf4c3b0949a837775534e7caf478d6ef3e7e84fa75d014facb931565c65a5`
@@ -64,6 +65,8 @@ Origin: the owner's `video_to_occupancy.py`, sha256 `29daf4c3b0949a837775534e7ca
 3. The rasterising loop is vectorised with the same rule (the highest point paints the cell), and the job writes `occupancy.json`.
 
 4. **Fix:** the plane normal now points toward the first camera, instead of following the `normal[2] >= 0` rule. In VGGT's camera frame +Z points at the ground, so the old rule made rooftops and trees negative: the elevation test flagged dips, and the orthomosaic painted the ground over the canopy. A normal anti-parallel to +Z is rotated 180° about X, which avoids the degenerate Rodrigues case.
+
+5. (dvsa-2) Flight path: the camera centres from `cameras.json` go through the same ground alignment and pixel mapping as the points, and are drawn as a solid white line (green dot = first keyframe, red dot = last) on a copy of the orthomosaic, `orthomosaic_approx_trajectory.png`. `orthomosaic_approx.png` is unchanged.
 
 Known caveat, kept as tested: `scene_aligned.ply` holds the cleaned cloud *before* plane alignment.
 

@@ -5,7 +5,7 @@ Lineage
 -------
 Origin   : owner's ``video_to_occupancy.py`` (VGGT-SLAM-2-semantic.docx), sha256 (LF)
            29daf4c3b0949a837775534e7caf478d6ef3e7e84fa75d014facb931565c65a5
-Version  : dvsa-1
+Version  : dvsa-2
 Changes  :
   1. Step 1 (ffmpeg) and the VGGT forward pass are removed: the points, colours and confidence
      mask are read from the ``<frame>.npz`` files written by the reconstruction engine
@@ -22,6 +22,10 @@ Changes  :
      over canopy. Elevated points are now positive, as the thresholds and painting order assume.
      A normal anti-parallel to +Z (the usual nadir case) is rotated by 180 degrees about X instead
      of going through the degenerate Rodrigues formula.
+  6. Flight path: when the reconstruction wrote ``cameras.json``, the camera centres go through
+     the same ground alignment and pixel mapping as the points and are drawn as a solid white
+     line (green dot = first keyframe, red dot = last) on a copy of the orthomosaic,
+     ``orthomosaic_approx_trajectory.png``. ``orthomosaic_approx.png`` is unchanged.
 
 Kept as tested (known caveat, see LINEAGE.md): ``scene_aligned.ply`` holds the outlier-cleaned
 cloud *before* the plane alignment.
@@ -56,8 +60,8 @@ def top_point_per_cell(cell, z):
     return rev[first]
 
 
-def align_to_ground(points, plane_model):
-    """Rotate/shift so the RANSAC ground plane is Z = 0 and points above it have Z > 0."""
+def ground_transform(plane_model):
+    """(R, d) such that ``p @ R.T + [0, 0, d]`` puts the plane at Z = 0 with the camera side Z > 0."""
     a, b, c, d = plane_model
     normal = np.array([a, b, c])
     if d < 0:  # Ensure normal points upward toward the drone (the camera is at the origin)
@@ -76,9 +80,47 @@ def align_to_ground(points, plane_model):
     else:
         R = np.eye(3) + vx + vx @ vx * ((1 - c_ang) / (s**2 + 1e-8))
 
+    return R, d
+
+
+def align_to_ground(points, plane_model):
+    """Rotate/shift so the RANSAC ground plane is Z = 0 and points above it have Z > 0."""
+    R, d = ground_transform(plane_model)
     aligned_pts = points @ R.T
     aligned_pts[:, 2] += d  # Shift ground elevation to Z = 0
     return aligned_pts
+
+
+def load_cameras(pointcloud_dir):
+    """(N, 3) camera centres in keyframe order from ``cameras.json``, or None if absent."""
+    path = os.path.join(pointcloud_dir, "cameras.json")
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as fh:
+        cams = json.load(fh).get("cameras") or []
+    return np.array([c["center"] for c in cams], dtype=np.float64).reshape(-1, 3) if cams else None
+
+
+def camera_pixels(centers, plane_model, min_xy, cell_size):
+    """Orthomosaic pixel (x, y) of each camera's ground point, with the same mapping as the points."""
+    aligned = align_to_ground(centers, plane_model)
+    return (aligned[:, :2] - min_xy) / cell_size
+
+
+def draw_trajectory(ortho_rgb, pixels):
+    """Copy of the orthomosaic with the path as a solid white line; green start dot, red end dot."""
+    out = ortho_rgb.copy()
+    scale = max(out.shape[:2]) / 600.0
+    thick, radius = max(1, round(2 * scale)), max(3, round(6 * scale))
+    shift = 4  # sub-pixel precision for the anti-aliased line
+    pts = np.round(np.asarray(pixels) * (1 << shift)).astype(np.int32).reshape(-1, 1, 2)
+    if len(pts) > 1:
+        cv2.polylines(out, [pts], False, (255, 255, 255), thick, cv2.LINE_AA, shift)
+    for (x, y), colour in ((pixels[0], (0, 200, 0)), (pixels[-1], (220, 0, 0))):
+        centre = (int(round(x)), int(round(y)))
+        cv2.circle(out, centre, radius + max(1, thick // 2), (0, 0, 0), -1, cv2.LINE_AA)
+        cv2.circle(out, centre, radius, colour, -1, cv2.LINE_AA)
+    return out
 
 
 def main():
@@ -146,10 +188,21 @@ def main():
     cv2.imwrite(os.path.join(args.output, "orthomosaic_approx.png"), cv2.cvtColor(ortho_rgb, cv2.COLOR_RGB2BGR))
     cv2.imwrite(os.path.join(args.output, "occupancy_grid.png"), occ_grid)
 
+    trajectory = None
+    centers = load_cameras(args.pointclouds)
+    if centers is not None and len(centers):
+        px = camera_pixels(centers, plane_model, min_xy, cell_size)
+        path_rgb = draw_trajectory(ortho_rgb, px)
+        cv2.imwrite(os.path.join(args.output, "orthomosaic_approx_trajectory.png"),
+                    cv2.cvtColor(path_rgb, cv2.COLOR_RGB2BGR))
+        inside = (px[:, 0] >= 0) & (px[:, 0] < W) & (px[:, 1] >= 0) & (px[:, 1] < H)
+        trajectory = {"keyframes": int(len(px)), "inside_image": int(inside.sum()),
+                      "pixels_xy": [[round(float(x), 1), round(float(y), 1)] for x, y in px]}
+
     summary = {"points": int(len(aligned_pts)), "plane": [float(x) for x in plane_model],
                "plane_inliers": int(len(inliers)), "grid": [H, W], "cell_size": float(cell_size),
                "free_cells": int((occ_grid == 255).sum()), "occupied_cells": int((occ_grid == 0).sum()),
-               "unknown_cells": int((occ_grid == 127).sum())}
+               "unknown_cells": int((occ_grid == 127).sum()), "trajectory": trajectory}
     with open(os.path.join(args.output, "occupancy.json"), "w", encoding="utf-8") as fh:
         json.dump(summary, fh, indent=1)
     print("Done! Saved orthomosaic_approx.png and occupancy_grid.png")
