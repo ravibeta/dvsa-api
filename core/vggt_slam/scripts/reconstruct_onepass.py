@@ -5,7 +5,7 @@ Lineage
 -------
 Origin   : owner's ``export_vggt_to_semantic_slam.py`` (tested with VGGT-1B, see
            VGGT-SLAM-2-semantic.docx), sha256 (LF) 0d0cedd328a320946e3699d4e51d295a3e78e00e969d6c0b28389b1ea18e8d66
-Version  : dvsa-1
+Version  : dvsa-2
 Changes  :
   1. Hard-coded ``data/keyframes`` / ``data/pointclouds`` and ``facebook/VGGT-1B`` became
      ``--keyframes`` / ``--pointclouds`` / ``--checkpoint`` (default: the commercial checkpoint).
@@ -17,6 +17,9 @@ Changes  :
      weights 58 frames peaked at 9.4 GiB on an 8 GiB GPU; Windows spilled into shared memory and
      the pass took 400 s. bf16: 5.5 GiB, 21 s; points within 0.12% (median) of the fp32 run,
      99.3% identical confidence mask. The heads stay fp32 (upstream runs them with autocast off).
+  6. Writes ``cameras.json``: each keyframe's camera centre in VGGT's world frame (the first
+     camera), from the camera head's pose encoding (``C = -R^T t``). The occupancy stage draws it
+     as the flight path over the orthomosaic.
 
 The ``vggt`` package is Meta's facebookresearch/vggt, imported from the checkout dvsa-api
 downloads at run time (never vendored). Weights come from Hugging Face; a gated checkpoint
@@ -36,6 +39,12 @@ import torch
 TARGET_H, TARGET_W = 294, 518
 
 
+def camera_centers(extrinsic):
+    """Camera centres in world coordinates from (N, 3, 4) camera-from-world extrinsics: C = -R^T t."""
+    R, t = extrinsic[:, :3, :3], extrinsic[:, :3, 3]
+    return -np.einsum("nji,nj->ni", R, t)
+
+
 def main():
     p = argparse.ArgumentParser(description="One-pass VGGT -> per-keyframe .npz point clouds")
     p.add_argument("--keyframes", required=True, help="Directory of keyframe .jpg images")
@@ -49,6 +58,7 @@ def main():
 
     from vggt.models.vggt import VGGT
     from vggt.utils.load_fn import load_and_preprocess_images
+    from vggt.utils.pose_enc import pose_encoding_to_extri_intri
 
     os.makedirs(args.pointclouds, exist_ok=True)
     image_paths = sorted(glob.glob(os.path.join(args.keyframes, "*.jpg")))
@@ -78,6 +88,10 @@ def main():
     conf_all = predictions["world_points_conf"].squeeze(0).float().cpu().numpy() # (N, H, W)
     imgs_all = images.permute(0, 2, 3, 1).cpu().numpy()                          # (N, H, W, 3)
 
+    extrinsic, _ = pose_encoding_to_extri_intri(predictions["pose_enc"].float(), images.shape[-2:],
+                                                build_intrinsics=False)
+    centers = camera_centers(extrinsic.squeeze(0).cpu().numpy())
+
     conf_thresh = float(np.percentile(conf_all, args.conf_percentile))
 
     for idx, img_path in enumerate(image_paths):
@@ -101,6 +115,11 @@ def main():
             mask=valid_mask.astype(bool),
             colors=rgb,
         )
+
+    cameras = [{"frame": os.path.splitext(os.path.basename(pth))[0], "center": [float(v) for v in c]}
+               for pth, c in zip(image_paths, centers)]
+    with open(os.path.join(args.pointclouds, "cameras.json"), "w", encoding="utf-8") as fh:
+        json.dump({"frame": "vggt_world (first camera)", "cameras": cameras}, fh, indent=1)
 
     summary = {"frames": len(image_paths), "model_resolution": list(pts_all.shape[1:3]),
                "conf_threshold": conf_thresh, "checkpoint": args.checkpoint, "device": device,

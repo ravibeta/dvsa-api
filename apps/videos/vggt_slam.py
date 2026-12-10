@@ -9,7 +9,8 @@ every artefact next to the video's frames, in semantic-vggt-slam's own layout::
     {account_id}/images/{video_pk}/vggt/data/clip_features/frame_0001_clip.pt ...
     {account_id}/images/{video_pk}/vggt/data/fused_semantic_pointcloud.npz
     {account_id}/images/{video_pk}/vggt/data/navigation/{floor_plane,occupancy_grid}.npz, exports/...
-    {account_id}/images/{video_pk}/vggt/output/{orthomosaic_approx,occupancy_grid}.png, scene_aligned.ply
+    {account_id}/images/{video_pk}/vggt/output/{orthomosaic_approx,orthomosaic_approx_trajectory,occupancy_grid}.png,
+    {account_id}/images/{video_pk}/vggt/output/scene_aligned.ply
     {account_id}/images/{video_pk}/vggt/output/<search_term>/heatmaps/*.png, result.json, highlight.ply
 
 Stages (in order): ``keyframes`` -> ``reconstruct`` (engine) -> ``occupancy`` -> ``clip_features``
@@ -149,11 +150,11 @@ def plan(opts: Dict[str, Any], queries: List[str]) -> List[Dict[str, Any]]:
         ("keyframes", {"fps": opts["fps"], "max_frames": opts["max_frames"]}, [],
          ["data/keyframes"]),
         ("reconstruct", {"engine": opts["engine"], "checkpoint": opts["checkpoint"], "conf_percentile": 35.0,
-                         "precision": opts["precision"]},
+                         "precision": opts["precision"], "cameras": True},
          ["keyframes"], ["data/pointclouds"]),
-        ("occupancy", {"grid_res": 600, "obstacle_height": 0.025}, ["reconstruct"],
-         ["output/orthomosaic_approx.png", "output/occupancy_grid.png", "output/scene_aligned.ply",
-          "output/occupancy.json"]),
+        ("occupancy", {"grid_res": 600, "obstacle_height": 0.025, "trajectory": True}, ["reconstruct"],
+         ["output/orthomosaic_approx.png", "output/orthomosaic_approx_trajectory.png", "output/occupancy_grid.png",
+          "output/scene_aligned.ply", "output/occupancy.json"]),
         ("clip_features", {"model": CLIP_MODEL}, ["keyframes"], ["data/clip_features"]),
         ("fuse", {"voxel_size": vs}, ["reconstruct", "clip_features"], ["data/fused_semantic_pointcloud.npz"]),
         ("navigation", {"voxel_size": vs, "resolution": round(2.5 * vs, 6)}, ["fuse"], ["data/navigation"]),
@@ -264,7 +265,8 @@ def result_urls(config: AzureEnvironmentConfig, account_id, video_pk, manifest: 
     from core.azure import blob as azure_blob  # noqa: PLC0415
 
     prefix = blob_prefix(account_id, video_pk)
-    wanted = {"vggt_slam.json", "output/orthomosaic_approx.png", "output/occupancy_grid.png",
+    wanted = {"vggt_slam.json", "output/orthomosaic_approx.png", "output/orthomosaic_approx_trajectory.png",
+              "output/occupancy_grid.png",
               "output/scene_aligned.ply", "data/fused_semantic_pointcloud.npz",
               "data/navigation/occupancy_grid.png", "data/navigation/navigation.json",
               "data/navigation/exports/occupancy_map.png", "data/navigation/exports/occupancy_map.pgm",
