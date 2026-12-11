@@ -316,7 +316,7 @@ class OrthomosaicEndpoint(TestCase):
     def setUp(self):
         cache.clear()
         self.client = APIClient()
-        self.user = User.objects.create_user(email="ortho@example.com", password="testpass123",
+        self.user = User.objects.create_user(id=7, email="ortho@example.com", password="testpass123",
                                              first_name="Or", last_name="Tho")
         self.client.force_authenticate(user=self.user)
 
@@ -365,14 +365,15 @@ class OrthomosaicEndpoint(TestCase):
 
     def test_explicit_sas_url_defaults_video_pk_to_zero(self):
         with patch.object(jobs, "start_job", return_value={"state": jobs.QUEUED}) as start:
-            resp = self.client.put(self.url, {"account_id": "9", "sas_url": SAS})
+            resp = self.client.put(self.url, {"account_id": "7", "sas_url": SAS})
         assert resp.status_code == status.HTTP_202_ACCEPTED and resp.json()["video_pk"] == 0
-        assert start.call_args.args == ("9", 0, SAS)
+        assert start.call_args.args == ("7", 0, SAS)
 
     def test_validation_and_auth(self):
         assert self.client.put(self.url, {}).status_code == status.HTTP_400_BAD_REQUEST
         assert self.client.put(self.url, {"account_id": "7", "video_id": "999999"}).status_code == 404
-        assert self.client.put(self.url, {"account_id": "none-here"}).status_code == 404
+        assert self.client.put(self.url, {"account_id": "7"}).status_code == 404  # no videos yet
+        assert self.client.put(self.url, {"account_id": "none-here"}).status_code == 403  # not theirs
         assert self.client.get(self.url).status_code == status.HTTP_400_BAD_REQUEST
         anon = APIClient()
         assert anon.put(self.url, {"account_id": "7"}).status_code in (401, 403)
@@ -385,7 +386,7 @@ class OrthomosaicEndpoint(TestCase):
         assert resp.status_code == status.HTTP_200_OK
         assert resp.json() == {"account_id": "7", "video_pk": entity.pk, "state": jobs.RUNNING}
         assert status_fn.call_args.args == ("7", entity.pk)
-        assert self.client.get(self.url, {"account_id": "nobody"}).status_code == 404
+        assert self.client.get(self.url, {"account_id": "nobody"}).status_code == 403
 
 
 # ----- upload hook --------------------------------------------------------------------------------

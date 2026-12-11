@@ -72,7 +72,7 @@ class CornersEndpoint(TestCase):
 
     def setUp(self):
         self.client = APIClient()
-        self.user = User.objects.create_user(
+        self.user = User.objects.create_user(id=7, 
             email="corners@example.com", password="testpass123",
             first_name="Cor", last_name="Ners",
         )
@@ -113,7 +113,7 @@ class CornersEndpoint(TestCase):
         dl, extract, sas = self._patches()
         with dl, extract, sas:
             resp = self.client.put(self.url, {
-                "account_id": "9",
+                "account_id": "7",
                 "sas_url": "https://sadronevideo.blob.core.windows.net/input/9/x.mp4",
             })
         assert resp.status_code == status.HTTP_200_OK
@@ -128,8 +128,13 @@ class CornersEndpoint(TestCase):
 
     def test_no_video_for_account_returns_404(self):
         self.client.force_authenticate(user=self.user)
-        resp = self.client.put(self.url, {"account_id": "does-not-exist"})
+        resp = self.client.put(self.url, {"account_id": "7"})  # own account, no videos yet
         assert resp.status_code == status.HTTP_404_NOT_FOUND
+
+    def test_other_users_account_is_forbidden(self):
+        self.client.force_authenticate(user=self.user)
+        resp = self.client.put(self.url, {"account_id": "does-not-exist"})
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
 
     def test_requires_account_id(self):
         self.client.force_authenticate(user=self.user)

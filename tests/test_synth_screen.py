@@ -144,7 +144,7 @@ class UploadScreen(TestCase):
     def setUp(self):
         cache.clear()  # keep per-scope throttle state from leaking across tests
         self.client = APIClient()
-        self.user = User.objects.create_user(
+        self.user = User.objects.create_user(id=7, 
             email="upload@example.com", password="testpass123",
             first_name="Up", last_name="Loader",
         )
@@ -287,7 +287,8 @@ class UploadScreen(TestCase):
                 self.url, {"account_id": "abc", "file": self._file()},
                 format="multipart",
             )
-        assert resp.status_code == status.HTTP_400_BAD_REQUEST
+        # Not the caller's account, so it is refused before any validation.
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
 
     def test_requires_file_and_account_id(self):
         resp = self.client.post(self.url, {"account_id": "7"}, format="multipart")

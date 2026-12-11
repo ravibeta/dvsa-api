@@ -36,7 +36,7 @@ def test_failure_falls_back_to_the_stored_url(entity):
 @pytest.mark.django_db
 def test_detail_endpoint_returns_a_playable_url(entity):
     client = APIClient()
-    client.force_authenticate(User.objects.create_user(email="sas@example.com", password="pw-123456"))
+    client.force_authenticate(User.objects.create_user(id=5, email="sas@example.com", password="pw-123456"))
     with mock.patch("apps.videos.vehicles.fresh_source_url", return_value="https://fresh?sig=new"):
         res = client.get(f"/api/v1/videos/video-entities/{entity.pk}/")
     assert res.status_code == 200 and res.json()["sas_url"] == "https://fresh?sig=new"
@@ -62,7 +62,7 @@ def _detail(client, entity, existing):
 @pytest.fixture
 def client(db):
     c = APIClient()
-    c.force_authenticate(User.objects.create_user(email="poster@example.com", password="pw-123456"))
+    c.force_authenticate(User.objects.create_user(id=5, email="poster@example.com", password="pw-123456"))
     return c
 
 

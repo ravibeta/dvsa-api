@@ -298,7 +298,7 @@ class TestPutWithQueries:
         from apps.users.models import User
 
         c = APIClient()
-        c.force_authenticate(User.objects.create_user(email="q@example.com", password="pw-123456"))
+        c.force_authenticate(User.objects.create_user(id=5, email="q@example.com", password="pw-123456"))
         return c
 
     @pytest.fixture
