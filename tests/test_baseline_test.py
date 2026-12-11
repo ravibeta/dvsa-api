@@ -96,7 +96,7 @@ class BaselineTestEndpoint(TestCase):
 
     def setUp(self):
         self.client = APIClient()
-        self.user = User.objects.create_user(
+        self.user = User.objects.create_user(id=2, 
             email="baseline@example.com", password="testpass123",
             first_name="Base", last_name="Line",
         )

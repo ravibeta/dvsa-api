@@ -37,7 +37,7 @@ class FrameExtractEndpoint(TestCase):
 
     def setUp(self):
         self.client = APIClient()
-        self.user = User.objects.create_user(
+        self.user = User.objects.create_user(id=7, 
             email="frames@example.com", password="testpass123",
             first_name="Fra", last_name="Mes",
         )
@@ -97,7 +97,7 @@ class FrameExtractEndpoint(TestCase):
              patch("apps.videos.frame_extract._stride_samples", return_value=[(0.0, _JPEG)]), \
              patch("core.azure.blob.put_blob_and_sas", side_effect=_fake_put):
             resp = self.client.post(self.url, {
-                "account_id": "9",
+                "account_id": "7",
                 "video_sas_url": "https://sadronevideo.blob.core.windows.net/input/9/x.mp4",
             })
         assert resp.status_code == status.HTTP_200_OK
@@ -129,8 +129,14 @@ class FrameExtractEndpoint(TestCase):
 
     def test_no_video_for_account_returns_404(self):
         self.client.force_authenticate(user=self.user)
-        resp = self.client.post(self.url, {"account_id": "does-not-exist"})
+        VideoEntity.objects.filter(account_id="7").delete()  # own account, no videos
+        resp = self.client.post(self.url, {"account_id": "7"})
         assert resp.status_code == status.HTTP_404_NOT_FOUND
+
+    def test_other_users_account_is_forbidden(self):
+        self.client.force_authenticate(user=self.user)
+        resp = self.client.post(self.url, {"account_id": "does-not-exist"})
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
 
     def test_video_id_not_found_returns_404(self):
         self.client.force_authenticate(user=self.user)
