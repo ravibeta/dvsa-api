@@ -1,0 +1,25 @@
+# Keep secrets, local data and bulky artefacts out of every build context.
+local-startup-scripts/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+.git/
+.cursor/
+.vscode/
+.idea/
+**/__pycache__/
+**/*.pyc
+htmlcov/
+logs/
+.pytest_cache/
+node_modules/
+
+db.sqlite3
+db.sqlite3-journal
+media/
+models/
+*.mp4
+*.docx

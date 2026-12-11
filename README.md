@@ -203,3 +203,25 @@ The upstream repositories are downloaded at run time and kept up to date. The fi
 what changed in each, are listed in `core/vggt_slam/scripts/LINEAGE.md`. Licenses are in
 `THIRD_PARTY_NOTICES.md`. Note that `facebook/VGGT-1B` is **non-commercial**; use the commercial
 checkpoint for any deployment.
+
+### Run the API with the GPU in Docker
+
+Some of the stack only ships Linux wheels (`gtsam-develop`, for the planned `slam` engine), so on
+Windows run the API in a Linux container. You need Docker Desktop with the WSL2 backend and an
+NVIDIA driver; check with
+`docker run --rm --gpus all nvidia/cuda:12.8.1-base-ubuntu24.04 nvidia-smi`.
+
+```bash
+# export the same settings as a local run first (VGGT_ALLOWED, HF_TOKEN, AZURE_*, ...)
+docker compose -f docker-compose.vggt.yml up --build     # http://127.0.0.1:8000
+docker compose -f docker-compose.vggt.yml down
+```
+
+- `docker/vggt/Dockerfile`: CUDA 12.8, Python 3.12, torch 2.11 (cu128, which RTX 50-series needs),
+  `requirements/vggt.txt`, `git` and `ffmpeg`. It runs as a non-root user.
+- **The working tree is mounted at `/app`.** Code edits are live, and the container uses the same
+  `db.sqlite3`, so don't run a local API and the container at the same time.
+- **Downloads are kept between rebuilds.** Weights and upstream checkouts sit in the
+  `dvsa-cache` volume (`~/.cache` in the container, with `DVSA_VGGT_HOME` under it).
+- **No secrets are written anywhere.** The compose file lists variable names only, and Compose
+  copies each value from the shell that runs it.
