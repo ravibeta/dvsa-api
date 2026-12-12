@@ -467,7 +467,7 @@ class TestView:
         from apps.users.models import User
 
         c = APIClient()
-        c.force_authenticate(User.objects.create_user(email="vggt@example.com", password="pw-123456"))
+        c.force_authenticate(User.objects.create_user(id=5, email="vggt@example.com", password="pw-123456"))
         return c
 
     @pytest.fixture
@@ -485,7 +485,7 @@ class TestView:
         ({}, 400),
         ({"account_id": "5"}, 400),
         ({"account_id": "5", "video_id": "999"}, 404),
-        ({"account_id": "6", "video_id": "VID"}, 404),
+        ({"account_id": "6", "video_id": "VID"}, 403),
         ({"account_id": "5", "video_id": "VID", "voxel_size": "abc"}, 400),
         ({"account_id": "5", "video_id": "VID", "voxel_size": 5}, 400),
         ({"account_id": "5", "video_id": "VID", "queries": ["a", "b", "c", "d", "e", "f"]}, 400),

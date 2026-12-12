@@ -324,7 +324,7 @@ class VehiclesEndpoint(TestCase):
 
     def setUp(self):
         self.client = APIClient()
-        self.user = User.objects.create_user(email="vehicles@example.com", password="testpass123",
+        self.user = User.objects.create_user(id=5, email="vehicles@example.com", password="testpass123",
                                              first_name="Veh", last_name="Icles")
         self.entity = VideoEntity()
         self.entity.create_video(account_id="5", sas_url="https://sadronevideo.blob.core.windows.net/input/5/v.mp4")
@@ -359,7 +359,7 @@ class VehiclesEndpoint(TestCase):
         assert self.client.put(self.url, {**bad, "start_s": "abc"}, format="json").status_code == 400
         assert self.client.put(self.url, {**bad, "start_s": 5, "end_s": 2}, format="json").status_code == 400
         other = {"account_id": "6", "video_id": self.entity.pk}  # someone else's video
-        assert self.client.put(self.url, other, format="json").status_code == 404
+        assert self.client.put(self.url, other, format="json").status_code == 403
 
     def test_generates_uploads_and_returns_sas_url(self):
         resp, m = self._put({"account_id": "5", "video_id": self.entity.pk})

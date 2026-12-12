@@ -22,7 +22,7 @@ from rest_framework.views import APIView
 from core.azure import AzureEnvironmentConfig, create_session_azure_environment
 from core.azure import synth_screen
 from core.pagination import StandardResultsSetPagination
-from core.permissions import IsOwnerOrReadOnly
+from core.permissions import IsAccountOwner, IsOwnerOrReadOnly
 
 from .models import ImageEntity, Video, VideoEntity
 from .serializers import (FrameExtractRequestSerializer, FrameResultSerializer,
@@ -80,20 +80,22 @@ class VideoProcessView(APIView):
 class VideoEntityViewSet(viewsets.ModelViewSet):
     """CRUD for account-scoped VideoEntity rows."""
 
-    queryset = VideoEntity.objects.all()
     serializer_class = VideoEntitySerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsAccountOwner]
+
+    def get_queryset(self):
+        # Only the caller's own account: another user's video is a 404 (not 403), so ids
+        # can't be probed. IsAccountOwner already refuses a foreign account_id.
+        return VideoEntity.objects.filter(account_id=str(self.request.user.pk))
 
     def list(self, request, *args, **kwargs):
-        account_id = request.query_params.get("account_id")
-        qs = VideoEntity.objects.filter(account_id=account_id) if account_id \
+        qs = self.get_queryset() if request.query_params.get("account_id") \
             else VideoEntity.objects.none()
         return Response(self.get_serializer(qs, many=True).data, status=status.HTTP_200_OK)
 
     def create(self, request, *args, **kwargs):
-        account_id = request.data.get("account_id")
         video = VideoEntity()
-        video.create_video(account_id=account_id)
+        video.create_video(account_id=str(request.user.pk))
         return Response(self.get_serializer(video).data, status=status.HTTP_201_CREATED)
 
 
@@ -267,7 +269,7 @@ class VideoUploadAPIView(APIView):
     """
 
     parser_classes = (MultiPartParser, FormParser)
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsAccountOwner]
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "video-upload"
 
@@ -426,7 +428,7 @@ class ChatAPIView(APIView):
     """Answer a question over an account's indexed frames (agentic synthesis)."""
 
     parser_classes = [MultiPartParser, FormParser, JSONParser]
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsAccountOwner]
 
     def put(self, request, pk=None, format=None):
         account_id = request.data.get("account_id")
@@ -463,7 +465,7 @@ class BaselineTestAPIView(APIView):
     """
 
     parser_classes = [MultiPartParser, FormParser, JSONParser]
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsAccountOwner]
 
     def put(self, request, pk=None, format=None):
         account_id = request.data.get("account_id")
@@ -508,7 +510,7 @@ class CornersAPIView(APIView):
     """
 
     parser_classes = [MultiPartParser, FormParser, JSONParser]
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsAccountOwner]
 
     def put(self, request, pk=None, format=None):
         account_id = request.data.get("account_id")
@@ -587,7 +589,7 @@ class FrameExtractAPIView(APIView):
     """
 
     parser_classes = [MultiPartParser, FormParser, JSONParser]
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsAccountOwner]
 
     def post(self, request, format=None):
         serializer = FrameExtractRequestSerializer(data=request.data)
@@ -717,7 +719,7 @@ class VehicleTrackingAPIView(APIView):
     """
 
     parser_classes = [MultiPartParser, FormParser, JSONParser]
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsAccountOwner]
 
     @staticmethod
     def _resolve(data):
@@ -806,7 +808,7 @@ class OrthomosaicAPIView(APIView):
     """
 
     parser_classes = [MultiPartParser, FormParser, JSONParser]
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsAccountOwner]
 
     @staticmethod
     def _resolve(data):
@@ -895,7 +897,7 @@ class VggtSlamAPIView(APIView):
     """
 
     parser_classes = [MultiPartParser, FormParser, JSONParser]
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsAccountOwner]
 
     @staticmethod
     def _queries(data):
