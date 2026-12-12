@@ -25,7 +25,14 @@ from core.azure.agents import FoundryAgents, extract_search_phrase, search_servi
     ("Where is the red car?", "red car"),
     ("Can you see a footbridge over the tracks", "footbridge"),
     ("Provide a complete analysis of this drone video: describe the scene.", None),
-    ("How many trucks?", None),
+    ("How many trucks?", "trucks"),
+    ("How many buildings are encountered in this video?", "buildings"),
+    ("where is the factory?", "factory"),
+    # descriptive detail is kept; CLIP matches the whole description better than the head noun
+    ("How far away from the start is a parking garage with cars on rooftop", "parking garage with cars on rooftop"),
+    ("How far away from the start is a building with circular roof structure?",
+     "building with circular roof structure"),
+    ("How big is the triangular parking garage?", "triangular parking garage"),
 ])
 def test_heuristic_phrase(question, phrase):
     assert agents_mod._heuristic_phrase(question) == phrase
@@ -266,6 +273,36 @@ def test_slow_search_reports_running_and_still_stores_its_result(store, monkeypa
     for fut in list(vggt_slam._search_inflight.values()):
         fut.result(timeout=5)
     assert f"{PREFIX}/output/level_crossing/result.json" in store.container.store
+
+
+def _as_older_pipeline(store):
+    """Rewrite the stored manifest as a previous pipeline version wrote it (other fingerprints)."""
+    name = f"{PREFIX}/vggt_slam.json"
+    manifest = json.loads(store.container.store[name])
+    old = {n: f"old-{n}" for n in manifest["stages"]}
+    query = vggt_slam.plan(vggt_slam._manifest_options(manifest), ["railway track"])[-1]
+    old["query:railway_track"] = vggt_slam._fingerprint(query["name"], query["params"], query["deps"], old)
+    for n, st in manifest["stages"].items():
+        st["fingerprint"] = old[n]
+    store.container.store[name] = json.dumps(manifest).encode()
+    return manifest
+
+
+def test_older_reconstruction_is_still_searchable(store):
+    # A pipeline change that adds an output (e.g. cameras.json) changes the planned fingerprints;
+    # the stored point clouds, CLIP features and fused cloud a search reads are still valid.
+    manifest = _as_older_pipeline(store)
+    assert vggt_slam.search_ready(manifest) is None
+    out = vggt_slam.search("5", 2, ["railway track", "factory"], config=store.config)
+    assert out["railway track"]["state"] == "completed" and out["railway track"]["cached"] is True
+    assert out["factory"]["state"] == "completed" and out["factory"]["cached"] is False
+    assert [a[a.index("--query") + 1] for a in store.runs] == ["factory"]
+
+
+def test_search_needs_the_core_stages_completed(store):
+    manifest = json.loads(store.container.store[f"{PREFIX}/vggt_slam.json"])
+    manifest["stages"]["fuse"]["status"] = "running"
+    assert vggt_slam.search_ready(manifest) == "the 3D reconstruction is not finished (stage fuse)"
 
 
 def test_no_reconstruction_is_unavailable(store):

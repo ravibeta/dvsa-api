@@ -157,7 +157,8 @@ def plan(opts: Dict[str, Any], queries: List[str]) -> List[Dict[str, Any]]:
           "output/scene_aligned.ply", "output/occupancy.json"]),
         ("clip_features", {"model": CLIP_MODEL}, ["keyframes"], ["data/clip_features"]),
         ("fuse", {"voxel_size": vs}, ["reconstruct", "clip_features"], ["data/fused_semantic_pointcloud.npz"]),
-        ("navigation", {"voxel_size": vs, "resolution": round(2.5 * vs, 6)}, ["fuse"], ["data/navigation"]),
+        ("navigation", {"voxel_size": vs, "resolution": round(2.5 * vs, 6), "ortho_res": 600,
+                        "trajectory": True}, ["fuse", "reconstruct"], ["data/navigation"]),
     ]
     for q in queries:
         slug = query_slug(q)
@@ -361,7 +362,8 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
         return script("navigation_pipeline.py",
                       ["--fused", p("data", "fused_semantic_pointcloud.npz"), "--output_dir", p("data", "navigation"),
                        "--voxel_size", str(spec["params"]["voxel_size"]),
-                       "--resolution", str(spec["params"]["resolution"])])
+                       "--resolution", str(spec["params"]["resolution"]),
+                       "--pointclouds", p("data", "pointclouds"), "--ortho_res", str(spec["params"]["ortho_res"])])
 
     def _query(spec):
         prm = spec["params"]
@@ -616,18 +618,31 @@ def _manifest_options(manifest: Dict[str, Any]) -> Dict[str, Any]:
     return opts
 
 
-def _search_spec(opts: Dict[str, Any], term: str) -> Dict[str, Any]:
-    return plan(opts, [term])[-1]
+def _search_spec(opts: Dict[str, Any], term: str, manifest: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The query stage for ``term``, fingerprinted on the stored reconstruction's own stages.
+
+    A pipeline change that adds an output (e.g. ``cameras.json``) changes the planned fingerprints
+    but not the stored point clouds, CLIP features or fused cloud a search reads; using the
+    stored fingerprints keeps older reconstructions searchable and their stored results valid.
+    """
+    spec = plan(opts, [term])[-1]
+    stored = {d: ((manifest or {}).get("stages") or {}).get(d, {}).get("fingerprint") for d in spec["deps"]}
+    if manifest and all(stored.values()):
+        spec = {**spec, "fingerprint": _fingerprint(spec["name"], spec["params"], spec["deps"], stored)}
+    return spec
 
 
 def search_ready(manifest: Dict[str, Any], opts: Optional[Dict[str, Any]] = None) -> Optional[str]:
-    """``None`` when the stages a text search needs are complete, else why not."""
+    """``None`` when the stages a text search needs are complete, else why not.
+
+    Only completion counts: a search reads the stored outputs of these stages, which stay valid
+    when a later pipeline version adds outputs (and so new fingerprints) to them.
+    """
     if not manifest:
         return "no 3D reconstruction exists for this video"
-    opts = opts or _manifest_options(manifest)
-    stages = {s["name"]: s for s in plan(opts, [])}
+    stored = manifest.get("stages") or {}
     for name in SEARCH_CORE_STAGES:
-        if not _stage_done(manifest, stages[name]):
+        if (stored.get(name) or {}).get("status") != COMPLETED:
             return f"the 3D reconstruction is not finished (stage {name})"
     return None
 
@@ -714,8 +729,7 @@ def _run_search(config, account_id, video_pk, manifest: Dict[str, Any], opts: Di
 
     prefix = blob_prefix(account_id, video_pk)
     slug = query_slug(term)
-    stages = {s["name"]: s for s in plan(opts, [])}
-    key = f"{account_id}-{video_pk}-{stages['fuse']['fingerprint']}"
+    key = f"{account_id}-{video_pk}-{manifest['stages']['fuse']['fingerprint']}"
     root = _search_cache_root()
     cache_dir = os.path.join(root, key)
     with _cache_lock(key):
@@ -793,7 +807,7 @@ def search(account_id, video_pk, terms: List[str], *, timeout_s: Optional[float]
         if not manifest:
             out[term] = {"term": term, "state": "unavailable", "reason": search_ready(manifest)}
             continue
-        spec = _search_spec(opts, term)
+        spec = _search_spec(opts, term, manifest)
         cached = _cached_search(config, prefix, manifest, spec, term)
         if cached:
             out[term] = cached
