@@ -12,7 +12,7 @@ Merged and pruned from:
     sha256 (LF) 880b090dd2af672ff8e4e22ecb8a97c5264e67e7d5c34320e292376184cb9247
 Not used: step_3_a_star.py (needs start/goal), step_4_3d_path.py and visual_navigation.py
 (interactive Open3D viewers).
-Version  : dvsa-1
+Version  : dvsa-2
 Changes  :
   1. Step 1 RANSAC is unchanged, but the plane normal is oriented towards the first camera
      (VGGT's world origin) so a positive signed distance means "above the ground"; the
@@ -30,11 +30,18 @@ Changes  :
      a finer fused cloud gives a finer grid instead of a blocky one.
   6. The per-point colour loop is vectorised (the highest point of each cell paints it).
   7. Writes ``navigation.json`` for the job manifest.
+  8. ``exports/orthomosaic_2d.png`` was painted from the fused voxels at the grid resolution
+     (36x27 px for a 307 s flight), too small to read. With ``--pointclouds`` it is painted from
+     the dense per-keyframe points over the same floor extent, ``k`` pixels per grid cell
+     (longest side ~``--ortho_res``), so it stays aligned with ``occupancy_map.png`` (scaled by
+     ``k``). When ``cameras.json`` is present the flight path is drawn on it (white line, green
+     start dot, red end dot). The overlay and ROS exports keep the grid resolution.
 """
 
 import argparse
 import json
 import os
+import sys
 
 import cv2
 import numpy as np
@@ -98,6 +105,47 @@ def top_point_per_cell(cell, height):
     return rev[first]
 
 
+def detailed_ortho(pointcloud_dir, plane_model, grid, resolution, ortho_res):
+    """Orthomosaic of the dense points over the grid's floor extent, ``k`` px per grid cell.
+
+    Row 0 is the top of the map (max v), as in ``occupancy_map.png``. Returns
+    ``{"image": RGB array, "scale": k, "keyframes": n drawn}``.
+    """
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from occupancy_from_pointclouds import draw_trajectory, load_cameras, load_points  # noqa: PLC0415
+
+    n_rows, n_cols = grid["n_rows"], grid["n_cols"]
+    k = max(1, int(round(ortho_res / max(n_rows, n_cols))))
+    cell = resolution / k
+    rows, cols = n_rows * k, n_cols * k
+    (u0, v0), u_axis, v_axis = grid["origin"], grid["u_axis"], grid["v_axis"]
+    normal = np.asarray(plane_model[:3], dtype=np.float64)
+    norm = np.linalg.norm(normal)
+
+    def to_px(pts):
+        x = (pts @ u_axis - u0) / cell
+        y = rows - (pts @ v_axis - v0) / cell  # flip: row 0 = max v
+        return x, y
+
+    points, colors = load_points(pointcloud_dir)
+    x, y = to_px(points)
+    keep = (x >= 0) & (x < cols) & (y > 0) & (y <= rows)
+    col = np.floor(x[keep]).astype(int)
+    row = np.clip(np.ceil(y[keep]).astype(int) - 1, 0, rows - 1)
+    height = (points[keep] @ normal + plane_model[3]) / norm
+    image = np.full((rows, cols, 3), 205, dtype=np.uint8)  # gray = unobserved
+    top = top_point_per_cell(row * cols + col, height)
+    image[row[top], col[top]] = colors[keep][top]
+
+    centers = load_cameras(pointcloud_dir)
+    drawn = 0
+    if centers is not None and len(centers):
+        cx, cy = to_px(centers)
+        image = draw_trajectory(image, np.stack([cx, cy], axis=1))
+        drawn = int(len(centers))
+    return {"image": image, "scale": k, "keyframes": drawn}
+
+
 def main():
     p = argparse.ArgumentParser(description="Floor plane, occupancy grid and 2D map exports")
     p.add_argument("--fused", required=True, help="fused_semantic_pointcloud.npz")
@@ -109,6 +157,9 @@ def main():
     p.add_argument("--floor_tolerance", type=float, default=0.05, help="|height| counted as floor")
     p.add_argument("--obstacle_height", type=float, default=0.025, help="Height counted as an obstacle")
     p.add_argument("--alpha", type=float, default=0.45, help="Opacity of the occupancy overlay")
+    p.add_argument("--pointclouds", default=None,
+                   help="Directory of per-keyframe <frame>.npz (+ cameras.json) for a detailed orthomosaic_2d.png")
+    p.add_argument("--ortho_res", type=int, default=600, help="Approximate pixels along the longest side")
     args = p.parse_args()
 
     resolution = args.resolution or 2.5 * args.voxel_size
@@ -171,7 +222,11 @@ def main():
     top = top_point_per_cell(g["row"] * n_cols + g["col"], heights)
     ortho[g["row"][top], g["col"][top]] = colors[top]
     ortho_bgr = cv2.cvtColor(np.flipud(ortho), cv2.COLOR_RGB2BGR)
-    cv2.imwrite(os.path.join(exports, "orthomosaic_2d.png"), ortho_bgr)
+    detail = None
+    if args.pointclouds:
+        detail = detailed_ortho(args.pointclouds, plane_model, g, resolution, args.ortho_res)
+    cv2.imwrite(os.path.join(exports, "orthomosaic_2d.png"),
+                ortho_bgr if detail is None else cv2.cvtColor(detail["image"], cv2.COLOR_RGB2BGR))
 
     color_layer = ortho_bgr.copy()
     color_layer[occ_img == 0] = (0, 0, 255)     # red = occupied
@@ -183,6 +238,9 @@ def main():
                    plane_inliers=int(len(inliers)), height_range=[float(heights.min()), float(heights.max())],
                    grid=[int(n_rows), int(n_cols)], resolution=float(resolution),
                    free_cells=n_free, occupied_cells=n_occ, unknown_cells=int((occ == UNKNOWN).sum()))
+    if detail is not None:
+        summary.update(ortho_2d=list(detail["image"].shape[:2]), ortho_2d_scale=detail["scale"],
+                       trajectory_keyframes=detail["keyframes"])
     with open(os.path.join(args.output_dir, "navigation.json"), "w", encoding="utf-8") as fh:
         json.dump(summary, fh, indent=1)
     print(f"[SAVE] {args.output_dir}: floor_plane.npz, occupancy_grid.npz/.png, exports/")

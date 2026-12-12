@@ -124,6 +124,44 @@ class TestNavigationPipeline:
             assert abs(a @ b) < 1e-9
         assert np.linalg.norm(u) == pytest.approx(1) and np.linalg.norm(v) == pytest.approx(1)
 
+    def test_detailed_orthomosaic_is_aligned_with_the_grid_and_shows_the_path(self, nav, tmp_path):
+        # Flat ground at z = 0.55 (camera frame, normal towards the camera) with one red patch.
+        rng = np.random.default_rng(1)
+        n = 60000
+        pts = np.c_[rng.uniform(-1, 1, n), rng.uniform(-0.5, 0.5, n), np.full(n, 0.55)]
+        colors = np.full((n, 3), 90, dtype=np.uint8)
+        patch = (pts[:, 0] > 0.5) & (pts[:, 0] < 0.7) & (pts[:, 1] > 0.1) & (pts[:, 1] < 0.3)
+        colors[patch] = (200, 0, 0)
+        np.savez(tmp_path / "frame_0001.npz", pointcloud=pts.reshape(1, -1, 3), colors=colors.reshape(1, -1, 3),
+                 mask=np.ones((1, n), dtype=bool))
+        cams = [[-0.8, 0.0, 0.0], [0.0, 0.0, 0.0], [0.8, 0.0, 0.0]]
+        (tmp_path / "cameras.json").write_text(json.dumps({"cameras": [{"frame": f"frame_{i:04d}", "center": c}
+                                                                     for i, c in enumerate(cams, 1)]}))
+        plane = np.array([0.0, 0.0, -1.0, 0.55])
+        normal = plane[:3]
+        heights = pts @ normal + 0.55
+        g = nav.build_grid(pts, heights, normal, resolution=0.05, floor_tolerance=0.01, obstacle_height=0.025)
+        out = nav.detailed_ortho(str(tmp_path), plane, g, 0.05, ortho_res=600)
+        img, k = out["image"], out["scale"]
+        # k pixels per grid cell: same extent as occupancy_map.png, longest side ~600 px
+        assert img.shape[:2] == (g["n_rows"] * k, g["n_cols"] * k)
+        assert 500 <= max(img.shape[:2]) <= 700 and k > 1
+        assert out["keyframes"] == 3
+        # the red patch lands where the grid puts it (row 0 = max v, as in occupancy_map.png)
+        cell = 0.05 / k
+        u0, v0 = g["origin"]
+        centre = np.array([0.6, 0.2, 0.55])
+        x = int((centre @ g["u_axis"] - u0) / cell)
+        y = int(img.shape[0] - (centre @ g["v_axis"] - v0) / cell)
+        window = img[y - 6:y + 7, x - 6:x + 7].reshape(-1, 3)
+        painted = window[(window != 205).any(axis=1)]
+        assert len(painted) and (painted == (200, 0, 0)).all(axis=1).mean() > 0.9
+        # white flight path, green start dot, red end dot
+        white = (img == 255).all(axis=2)
+        assert white.sum() > 200
+        assert ((img[..., 1] == 200) & (img[..., 0] == 0)).any()
+        assert ((img[..., 0] == 220) & (img[..., 1] == 0)).any()
+
     def test_highest_point_paints_cell(self, nav):
         cell = np.array([0, 0, 1, 1, 1])
         height = np.array([0.1, 0.3, 0.2, 0.9, 0.5])
@@ -217,7 +255,8 @@ class TestPlan:
         changed = {k for k in a if a[k] != b[k]}
         assert changed == {"fuse", "navigation", "query:car"}
         nav = vggt_slam.plan(self.opts(voxel_size=0.004), [])[5]
-        assert nav["params"] == {"voxel_size": 0.004, "resolution": 0.01}
+        assert nav["params"] == {"voxel_size": 0.004, "resolution": 0.01, "ortho_res": 600, "trajectory": True}
+        assert nav["deps"] == ["fuse", "reconstruct"]  # the detailed orthomosaic_2d.png reads the point clouds
 
     def test_precision_change_reruns_reconstruction_onwards(self):
         a = self.fps(vggt_slam.plan(self.opts(), []))
@@ -363,7 +402,7 @@ class TestRunJob:
         assert job.ran() == self.ALL + ["query_and_visualize.py"]
         m = job.manifest()
         assert m["state"] == "completed" and m["params"]["voxel_size"] == 0.004
-        assert m["upstream"]["vggt"]["commit"] == "aaa" and m["lineage"]["scripts_version"] == "dvsa-2"
+        assert m["upstream"]["vggt"]["commit"] == "aaa" and m["lineage"]["scripts_version"] == "dvsa-3"
         assert all(s["status"] == "completed" for s in m["stages"].values())
         keys = set(job.container.store)
         for rel in ("data/keyframes/frame_0001.jpg", "data/pointclouds/frame_0001.npz",
@@ -382,6 +421,8 @@ class TestRunJob:
             assert args[script][args[script].index("--voxel_size") + 1] == "0.004", script
         nav = args["navigation_pipeline.py"]
         assert nav[nav.index("--resolution") + 1] == "0.01"
+        assert nav[nav.index("--pointclouds") + 1].endswith(os.path.join("data", "pointclouds"))
+        assert nav[nav.index("--ortho_res") + 1] == "600"
         assert args["reconstruct_onepass.py"][args["reconstruct_onepass.py"].index("--checkpoint") + 1] \
             == "facebook/VGGT-1B-Commercial"
         rec = args["reconstruct_onepass.py"]

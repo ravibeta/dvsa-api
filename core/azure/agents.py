@@ -67,9 +67,18 @@ _PHRASE_STOPWORDS = {
     "any", "this", "that", "video", "drone", "flight", "start", "from", "of", "in", "on", "at", "to",
     "many", "much", "long", "near", "first", "appear", "appears", "visible", "located", "it", "its",
 }
-# Words that end the object phrase: "the pedestrian overpass | across the railway track".
+# Words that end the object phrase because what follows is another place: "the pedestrian overpass
+# | across the railway track". "with" and "on" are not among them: they describe the object itself
+# ("building with circular roof structure", "parking garage with cars on rooftop"), and CLIP
+# matches the whole description better than its head noun.
 _PHRASE_BOUNDARY = re.compile(
-    r"\s(?:across|over|under|along|near|next|beside|by|in|on|at|from|to|with|of|between|behind)\s")
+    r"\s(?:across|over|under|along|near|next|beside|by|in|at|from|to|of|between|behind)\s")
+# Kept inside a phrase (dropped only at its ends).
+_PHRASE_CONNECTORS = {"with", "on"}
+# "how many buildings are encountered": the counted object ends at the first verb or place word.
+_COUNT_END = re.compile(
+    r"\s(?:are|is|were|was|do|does|did|can|could|appear|appears|encountered|visible|seen|there|in|at)\s")
+_PHRASE_MAX_WORDS = 6
 
 
 def search_service_up(config) -> bool:
@@ -111,18 +120,32 @@ def _vggt_enabled() -> bool:
 
 
 def _heuristic_phrase(query_text: str) -> Optional[str]:
-    """The object phrase of a question without a model, e.g. 'pedestrian overpass'."""
-    text = re.sub(r"[^a-z0-9\s'-]", " ", (query_text or "").lower())
-    m = re.search(r"\b(?:is|are|was|were|find|see|show|locate|of)\s+(?:the|a|an|any)\s+(.+)", text)
-    if not m:
-        return None  # no named object ("summarise the video", "how many trucks")
-    head = _PHRASE_BOUNDARY.split(" " + m.group(1) + " ")[0]
-    words = [w for w in head.split() if w not in _PHRASE_STOPWORDS]
-    return " ".join(words[:4]) or None
+    """The object phrase of a question without a model, e.g. 'pedestrian overpass'.
+
+    Keeps descriptive detail ("building with circular roof structure", up to six words), stops
+    where another place starts ("... across the railway track"), and takes the counted object of
+    "how many ..." questions.
+    """
+    text = " ".join(re.sub(r"[^a-z0-9\s'-]", " ", (query_text or "").lower()).split())
+    count = re.search(r"\bhow many\s+(.+)", text)
+    if count:
+        head = _COUNT_END.split(" " + count.group(1) + " ")[0]
+    else:
+        m = re.search(r"\b(?:is|are|was|were|find|see|show|locate|of)\s+(?:the|a|an|any)\s+(.+)", text)
+        if not m:
+            return None  # no named object ("summarise the video")
+        head = _PHRASE_BOUNDARY.split(" " + m.group(1) + " ")[0]
+    words = [w for w in head.split() if w in _PHRASE_CONNECTORS or w not in _PHRASE_STOPWORDS]
+    words = words[:_PHRASE_MAX_WORDS]
+    while words and words[-1] in _PHRASE_CONNECTORS:
+        words.pop()
+    while words and words[0] in _PHRASE_CONNECTORS:
+        words.pop(0)
+    return " ".join(words) or None
 
 
 def extract_search_phrase(config, query_text: str) -> Optional[str]:
-    """The visual object/place the question asks about (1-4 words), or ``None`` if there is none.
+    """The visual object/place the question asks about (1-6 words), or ``None`` if there is none.
 
     Uses the Azure OpenAI deployment when reachable, else a keyword heuristic.
     """
@@ -133,14 +156,15 @@ def extract_search_phrase(config, query_text: str) -> Optional[str]:
             getattr(config, "openai_endpoint", None), getattr(config, "openai_api_key", None),
             getattr(config, "gpt_deployment", None),
             api_version=getattr(config, "openai_api_version", "2024-06-01"),
-            temperature=0.0, max_tokens=16, timeout=8.0)
+            temperature=0.0, max_tokens=24, timeout=8.0)
         reply = client.complete(
             f"Question: {query_text}",
             system=("From a question about aerial drone footage, return only the visual object or "
-                    "place to look for, as 1 to 4 lowercase words without articles (for example "
-                    "'pedestrian overpass'). Reply NONE if the question names no object."))
+                    "place to look for, as 1 to 6 lowercase words without articles, keeping details "
+                    "that describe it (for example 'pedestrian overpass' or 'parking garage with "
+                    "cars on rooftop'). Reply NONE if the question names no object."))
         phrase = re.sub(r"[^a-z0-9\s-]", " ", (reply or "").lower()).strip()
-        phrase = " ".join(phrase.split()[:4])
+        phrase = " ".join(phrase.split()[:_PHRASE_MAX_WORDS])
         if phrase and phrase != "none":
             return phrase
         if phrase == "none":

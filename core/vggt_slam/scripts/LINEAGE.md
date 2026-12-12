@@ -1,4 +1,4 @@
-# Pipeline script lineage (scripts version `dvsa-2`)
+# Pipeline script lineage (scripts version `dvsa-3`)
 
 Every script used by `/api/v1/videos/vggt-slam/`, where it came from, and what dvsa-api
 changed. The machine-readable copy is `core/vggt_slam/lineage.py`; each job records the upstream
@@ -49,6 +49,7 @@ Not used: `step_3_a_star.py` (needs start and goal points), `step_4_3d_path.py` 
 4. A cell is occupied when any of its points is more than `--obstacle_height` (0.025) above the floor. It is free when it holds floor inliers and isn't occupied.
 5. `--resolution` defaults to 2.5 × `--voxel_size`, the same ratio as upstream's 0.05 / 0.02.
 6. The colour loop is vectorised, and the job writes `navigation.json`.
+7. (dvsa-3) `exports/orthomosaic_2d.png` was painted from the fused voxels at the grid resolution, which gave 36×27 px for a 307 s flight. With `--pointclouds` it is painted from the dense per-keyframe points over the same floor extent at `k` pixels per grid cell (longest side about `--ortho_res`, default 600), so it stays aligned with `occupancy_map.png` scaled by `k`. When `cameras.json` exists, the flight path is drawn on it: a white line with a green start dot and a red end dot. The overlay and the ROS exports keep the grid resolution.
 
 ### `reconstruct_onepass.py` (engine `onepass`)
 Origin: the owner's `export_vggt_to_semantic_slam.py`, sha256 `0d0cedd328a320946e3699d4e51d295a3e78e00e969d6c0b28389b1ea18e8d66`
