@@ -251,8 +251,19 @@ def _upload_paths(config, prefix: str, work_dir: str, rel_paths: List[str]) -> L
     return uploaded
 
 
+class DownloadFailed(RuntimeError):
+    """Some stored files could not be downloaded; the rest were, and stay cached for the next try."""
+
+    def __init__(self, failed: Dict[str, str]):
+        self.failed = failed
+        names = ", ".join(sorted(failed))
+        super().__init__(f"could not download {len(failed)} stored file(s): {names}")
+
+
 def _download_files(config, prefix: str, work_dir: str, rel_files: List[str]) -> None:
+    """Download each missing file. One failing file does not stop the others; failures are raised together."""
     container = _container_client(config)
+    failed: Dict[str, str] = {}
     for name in rel_files:
         path = os.path.join(work_dir, *name.split("/"))
         if os.path.isfile(path):
@@ -263,9 +274,14 @@ def _download_files(config, prefix: str, work_dir: str, rel_files: List[str]) ->
             with open(part, "wb") as fh:
                 container.get_blob_client(f"{prefix}/{name}").download_blob(max_concurrency=4).readinto(fh)
             os.replace(part, path)
+        except Exception as exc:  # noqa: BLE001
+            failed[name] = f"{type(exc).__name__}: {str(exc)[:200]}"
+            logger.warning("vggt download of %s/%s failed: %s", prefix, name, failed[name])
         finally:
             if os.path.exists(part):
                 os.remove(part)
+    if failed:
+        raise DownloadFailed(failed)
 
 
 def _save_manifest(config, prefix: str, work_dir: str, manifest: Dict[str, Any]) -> None:

@@ -631,9 +631,29 @@ def test_interrupted_download_leaves_no_file_that_looks_finished(tmp_path, monke
             return mock.Mock(download_blob=lambda **kw: mock.Mock(readinto=readinto))
 
     monkeypatch.setattr(vggt_slam, "_container_client", lambda cfg: Broken())
-    with pytest.raises(TimeoutError):
+    with pytest.raises(vggt_slam.DownloadFailed):
         vggt_slam._download_files(None, "5/images/2/vggt", str(tmp_path), ["data/fused_semantic_pointcloud.npz"])
     assert list((tmp_path / "data").iterdir()) == []  # neither the file nor a .part is left behind
+
+
+def test_one_unreadable_file_does_not_stop_the_other_downloads(tmp_path, monkeypatch):
+    bad = "data/pointclouds/frame_0037.npz"
+    names = ["data/pointclouds/frame_0036.npz", bad, "data/pointclouds/frame_0038.npz"]
+
+    class Flaky:
+        def get_blob_client(self, name):
+            def readinto(fh):
+                if name.endswith(bad):
+                    raise TimeoutError("Operation could not be completed within the specified time.")
+                fh.write(b"ok")
+            return mock.Mock(download_blob=lambda **kw: mock.Mock(readinto=readinto))
+
+    monkeypatch.setattr(vggt_slam, "_container_client", lambda cfg: Flaky())
+    with pytest.raises(vggt_slam.DownloadFailed) as err:
+        vggt_slam._download_files(None, "5/images/2/vggt", str(tmp_path), names)
+    assert list(err.value.failed) == [bad] and "frame_0037.npz" in str(err.value)
+    got = sorted(p.name for p in (tmp_path / "data" / "pointclouds").iterdir())
+    assert got == ["frame_0036.npz", "frame_0038.npz"]  # the neighbours are cached for the next try
 
 
 # ------------------------------------------------------------------- frame features + tags
