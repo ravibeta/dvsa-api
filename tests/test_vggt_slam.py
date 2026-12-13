@@ -287,7 +287,7 @@ class FakeBlob:
     def upload_blob(self, data, overwrite=True, content_settings=None):
         self.store[self.name] = data.read() if hasattr(data, "read") else data
 
-    def download_blob(self):
+    def download_blob(self, **kw):
         data = self.store[self.name]
         return mock.Mock(readall=lambda: data, readinto=lambda fh: fh.write(data))
 
@@ -441,6 +441,29 @@ class TestRunJob:
         # fresh temp dir: completed inputs are restored from storage, not recomputed
         assert job.ran() == ["lift_and_fuse.py", "navigation_pipeline.py"]
 
+    def test_failed_rerun_keeps_the_stored_stage_searchable(self, job):
+        # Stored by an older pipeline whose reconstruct parameters differ from today's plan; the
+        # re-run fails (e.g. no GPU runtime on this host, Docker down): the stored outputs were
+        # never replaced, so the stage stays completed and the scene stays searchable.
+        job.run()
+        job.ran()
+        m = job.manifest()
+        m["stages"]["reconstruct"]["fingerprint"] = "older-pipeline"
+        job.container.store["5/images/17/vggt/vggt_slam.json"] = json.dumps(m).encode()
+        job.fail_on.add("reconstruct_onepass.py")
+        out = job.run()
+        assert out["state"] == "failed" and out["stage"] == "reconstruct"
+        rec = job.manifest()["stages"]["reconstruct"]
+        assert rec["status"] == "completed" and rec["fingerprint"] == "older-pipeline"
+        assert rec["files"] == ["data/pointclouds/frame_0001.npz"] and "exploded" in rec["rerun_error"]
+        assert vggt_slam.search_ready(job.manifest()) is None
+        assert "rerun_error" in vggt_slam.status("5", 17)["stages"]["reconstruct"]
+
+    def test_failed_first_run_is_still_failed(self, job):
+        job.fail_on.add("reconstruct_onepass.py")
+        job.run()
+        assert job.manifest()["stages"]["reconstruct"]["status"] == "failed"
+
     def test_new_voxel_size_or_query_runs_only_what_changed(self, job):
         job.run()
         job.ran()
@@ -577,3 +600,17 @@ def test_stage_failure_leads_with_the_exception_line(tmp_path):
     ok = tmp_path / "ok.py"
     ok.write_text("print('fine')\n")
     assert vggt_slam.run_script(str(ok), [], cwd=str(tmp_path), pythonpath=[]) == "fine"
+
+
+def test_interrupted_download_leaves_no_file_that_looks_finished(tmp_path, monkeypatch):
+    class Broken:
+        def get_blob_client(self, name):
+            def readinto(fh):
+                fh.write(b"half")
+                raise TimeoutError("OperationTimedOut")
+            return mock.Mock(download_blob=lambda **kw: mock.Mock(readinto=readinto))
+
+    monkeypatch.setattr(vggt_slam, "_container_client", lambda cfg: Broken())
+    with pytest.raises(TimeoutError):
+        vggt_slam._download_files(None, "5/images/2/vggt", str(tmp_path), ["data/fused_semantic_pointcloud.npz"])
+    assert list((tmp_path / "data").iterdir()) == []  # neither the file nor a .part is left behind

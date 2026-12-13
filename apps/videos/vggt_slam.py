@@ -250,8 +250,14 @@ def _download_files(config, prefix: str, work_dir: str, rel_files: List[str]) ->
         if os.path.isfile(path):
             continue
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as fh:
-            container.get_blob_client(f"{prefix}/{name}").download_blob().readinto(fh)
+        part = f"{path}.part"  # a download cut short must not look like a finished file next time
+        try:
+            with open(part, "wb") as fh:
+                container.get_blob_client(f"{prefix}/{name}").download_blob(max_concurrency=4).readinto(fh)
+            os.replace(part, path)
+        finally:
+            if os.path.exists(part):
+                os.remove(part)
 
 
 def _save_manifest(config, prefix: str, work_dir: str, manifest: Dict[str, Any]) -> None:
@@ -418,6 +424,7 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
     persistent_root = str(_setting("DVSA_VGGT_WORK_DIR", ""))
     work_dir = None
     manifest: Dict[str, Any] = {}
+    previous: Dict[str, Optional[Dict[str, Any]]] = {}  # stage records before this run replaced them
     current = None
     config = None
     prefix = blob_prefix(account_id, video_pk)
@@ -476,6 +483,7 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
                 if _stage_done(manifest, spec) and not executed.intersection(spec["deps"]):
                     continue
                 executed.add(current)
+                previous[current] = manifest["stages"].get(current)
                 for dep in spec["deps"]:
                     if _stage_done(manifest, by_name[dep]):
                         ensure_local(dep)
@@ -486,6 +494,7 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
                 _save_manifest(config, prefix, work_dir, manifest)
                 runner = runners["query" if current.startswith("query:") else current]
                 result = runner(spec) or {}
+                previous.pop(current, None)  # uploading replaces the stored outputs
                 files = _upload_paths(config, prefix, work_dir, spec["outputs"])
                 manifest["stages"][current].update(
                     status=COMPLETED, completed_at=_now(), seconds=round(time.perf_counter() - t0, 2),
@@ -504,7 +513,14 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
                        "unavailable" if unavailable else "failed", current, exc)
         if manifest and config is not None and work_dir:
             try:
-                if current and current in manifest.get("stages", {}):
+                old = previous.get(current) if current else None
+                if old and old.get("status") == COMPLETED and old.get("files"):
+                    # A re-run (e.g. a newer pipeline version on a host without the GPU runtime)
+                    # failed before uploading anything, so the stored outputs are intact and stay
+                    # usable (searches, chat). Keep the completed record; note the failure beside it.
+                    manifest["stages"][current] = {**old, "rerun_error": str(exc)[:1000],
+                                                   "rerun_failed_at": _now()}
+                elif current and current in manifest.get("stages", {}):
                     manifest["stages"][current].update(status=FAILED, error=str(exc)[:1000])
                 manifest.update(state=FAILED, error=str(exc)[:1000])
                 _save_manifest(config, prefix, work_dir, manifest)
@@ -535,7 +551,8 @@ def status(account_id, video_pk, config: Optional[AzureEnvironmentConfig] = None
         if manifest.get("error"):
             state.setdefault("reason", manifest["error"])
     state["blob_prefix"] = blob_prefix(account_id, video_pk)
-    state["stages"] = {n: {k: s.get(k) for k in ("status", "seconds", "summary", "error") if s.get(k) is not None}
+    state["stages"] = {n: {k: s.get(k) for k in ("status", "seconds", "summary", "error", "rerun_error")
+                           if s.get(k) is not None}
                        for n, s in (manifest.get("stages") or {}).items()}
     state["params"] = manifest.get("params")
     state["upstream"] = manifest.get("upstream")

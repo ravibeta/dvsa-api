@@ -175,7 +175,7 @@ class FakeBlob:
     def upload_blob(self, data, overwrite=True, content_settings=None):
         self.store[self.name] = data.read() if hasattr(data, "read") else data
 
-    def download_blob(self):
+    def download_blob(self, **kw):
         data = self.store[self.name]
         return mock.Mock(readall=lambda: data, readinto=lambda fh: fh.write(data))
 
