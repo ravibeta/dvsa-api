@@ -892,6 +892,11 @@ class VggtSlamAPIView(APIView):
 
     ``GET`` ``?account_id=&video_id=`` returns ``{state, stage?, stages, params, upstream,
     lineage, urls}``; ``state`` is ``none | queued | running | completed | failed``.
+
+    With ``queries``, each term's result has ``matches`` (3D map heatmap frames) and, once the
+    ``frame_features`` stage exists, ``frame_matches`` (keyframes ranked by the dot product of
+    their whole-frame CLIP vector with the term) and ``tag_matches`` (every keyframe whose stored
+    aerial tags match the term literally, even a single frame).
     """
 
     parser_classes = [MultiPartParser, FormParser, JSONParser]
