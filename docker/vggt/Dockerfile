@@ -1,0 +1,56 @@
+# dvsa-api with the GPU / VGGT stack (Linux, CUDA 12.8), for local development and for running
+# the /vggt-slam pipeline where a Windows host lacks Linux-only wheels (gtsam-develop, used by
+# the planned `slam` engine). Build from the repo root:
+#
+#   docker compose -f docker-compose.vggt.yml build
+#
+# The image holds the dependencies and a copy of the code; docker-compose.vggt.yml bind-mounts
+# the working tree over /app so edits are live. No secrets are baked in: settings come from the
+# environment at run time (see docker-compose.vggt.yml).
+FROM nvidia/cuda:12.8.1-base-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONIOENCODING=utf-8 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:$PATH
+
+# Python 3.12 (Ubuntu 24.04), git (upstream checkouts), ffmpeg/ffprobe (upload validation, video
+# I/O), and the shared libraries OpenCV and Open3D load even when headless.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3.12 python3.12-venv python3.12-dev build-essential \
+        git ca-certificates ffmpeg \
+        libgl1 libegl1 libglib2.0-0 libgomp1 libx11-6 libxext6 libxrender1 libsm6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3.12 -m venv /opt/venv \
+    && pip install --upgrade pip setuptools wheel
+
+# torch first, from the CUDA 12.8 index: RTX 50-series (Blackwell, sm_120) needs cu128+.
+# Same versions as the tested Windows setup.
+RUN pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+
+COPY requirements/ /tmp/requirements/
+RUN pip install -r /tmp/requirements/vggt.txt && rm -rf /tmp/requirements
+
+# GTSAM with SL(4) factors (VGGT-SLAM 2.0's pose graph, for the planned `slam` engine). Linux wheels
+# only. --no-deps: it declares pytest>=9 as a runtime dependency (clashes with base.txt's pin); its
+# only real dependency, numpy, is already installed. ">=...dev0" opts in to development releases.
+RUN pip install --no-deps "gtsam-develop>=4.3.2.dev0" \
+    && python -c "import gtsam; gtsam.SL4; print('gtsam SL4 ok')"
+
+# Non-root user. ~/.cache is a volume in docker-compose.vggt.yml: Hugging Face weights, CLIP,
+# torch hub and the upstream checkouts (DVSA_VGGT_HOME) survive container rebuilds.
+RUN useradd -m -u 1001 -s /bin/bash app \
+    && mkdir -p /home/app/.cache/dvsa-vggt /app \
+    && chown -R app:app /home/app /app
+ENV DVSA_VGGT_HOME=/home/app/.cache/dvsa-vggt
+
+WORKDIR /app
+COPY --chown=app:app . /app
+USER app
+
+EXPOSE 8000
+CMD ["sh", "-c", "python manage.py migrate --noinput && python manage.py runserver 0.0.0.0:8000 --noreload"]

@@ -1,0 +1,121 @@
+# dvsa-api with the GPU / VGGT stack in a Linux container (local development).
+#
+#   docker compose -f docker-compose.vggt.yml up --build      # http://127.0.0.1:8000
+#   docker compose -f docker-compose.vggt.yml down
+#
+# Needs Docker Desktop (WSL2 backend) with NVIDIA GPU support. Uses the same SQLite database
+# (db.sqlite3) and settings module as a local run, through the bind-mounted working tree, so do
+# not run the Windows API and this container at the same time.
+#
+# Secrets: variables below are listed by NAME only. Compose copies each value from the shell that
+# runs it (unset names stay unset), so nothing secret is written to this file or the image.
+services:
+  api:
+    build:
+      context: .
+      dockerfile: docker/vggt/Dockerfile
+    image: dvsa-api-vggt:local
+    container_name: dvsa_api_vggt
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - .:/app
+      - dvsa-cache:/home/app/.cache
+    gpus: all
+    shm_size: "2gb"
+    environment:
+      DVSA_VGGT_HOME: /home/app/.cache/dvsa-vggt
+      # Pass-through (value taken from the launching shell):
+      SECRET_KEY:
+      JWT_SECRET_KEY:
+      DEBUG:
+      LOG_LEVEL:
+      HF_TOKEN:
+      VGGT_ALLOWED:
+      VIDEO_SYNTH_SCREEN_ENABLED:
+      SENTRY_DSN:
+      SENTRY_ENVIRONMENT:
+      PERPLEXITY_CHAT_API_KEY:
+      PERPLEXITY_GEO_API_KEY:
+      DASHSCOPE_API_KEY:
+      DASHSCOPE_API_URL:
+      AZURE_ACCOUNT_KEY:
+      AZURE_ACCOUNT_NAME:
+      AZURE_AGENT_MODEL:
+      AZURE_AI_VISION_API_KEY:
+      AZURE_AI_VISION_ENDPOINT:
+      AZURE_AI_VISION_REGION:
+      AZURE_CHAT_AGENT_NAME:
+      AZURE_CLIENT_ID:
+      AZURE_CLIENT_SECRET:
+      AZURE_CONTAINER_NAME:
+      AZURE_EMBEDDING_MODEL:
+      AZURE_FN_AGENT_NAME:
+      AZURE_LOCATION:
+      AZURE_OPENAI_ACCOUNT:
+      AZURE_OPENAI_API_KEY:
+      AZURE_OPENAI_API_VERSION:
+      AZURE_OPENAI_EMBEDDING_DEPLOYMENT:
+      AZURE_OPENAI_EMBEDDING_MODEL:
+      AZURE_OPENAI_ENDPOINT:
+      AZURE_OPENAI_GPT_DEPLOYMENT:
+      AZURE_OPENAI_GPT_MODEL:
+      AZURE_PROJECT_API_KEY:
+      AZURE_PROJECT_ENDPOINT:
+      AZURE_PROVISIONER:
+      AZURE_QWEN_API_KEY:
+      AZURE_QWEN_ENDPOINT:
+      AZURE_RESOURCE_GROUP:
+      AZURE_SEARCH_ADMIN_KEY:
+      AZURE_SEARCH_AGENT_NAME:
+      AZURE_SEARCH_API_VERSION:
+      AZURE_SEARCH_CONNECTION_ID:
+      AZURE_SEARCH_ENDPOINT:
+      AZURE_SEARCH_INDEX_NAME:
+      AZURE_SEARCH_LOCATION:
+      AZURE_SEARCH_RESOURCE_GROUP:
+      AZURE_SEARCH_RESOURCE_ID:
+      AZURE_SEARCH_SERVICE_NAME:
+      AZURE_SEARCH_SKU:
+      AZURE_SEARCH_SUBSCRIPTION:
+      AZURE_SEARCH_VECTOR_DIMENSIONS:
+      AZURE_SESSION_ISOLATION:
+      AZURE_STORAGE_ACCOUNT:
+      AZURE_STORAGE_CONNECTION_STRING:
+      AZURE_STORAGE_INPUT_CONTAINER:
+      AZURE_STORAGE_OUTPUT_CONTAINER:
+      AZURE_SUBSCRIPTION_ID:
+      AZURE_TENANT_ID:
+      AZURE_TOOL_AGENT_NAME:
+      AZURE_VIDEO_INDEXER_ACCESS_TOKEN:
+      AZURE_VIDEO_INDEXER_ACCOUNT:
+      AZURE_VIDEO_INDEXER_API_KEY:
+      AZURE_VIDEO_INDEXER_DEFAULT_ACCOUNT_ID:
+      AZURE_VIDEO_INDEXER_DEFAULT_PROJECT:
+      AZURE_VIDEO_INDEXER_REGION:
+      AZURE_VIDEO_INDEXER_RESOURCE_ID:
+      AZURE_VISION_API_VERSION:
+      AZURE_VISION_MODEL_VERSION:
+      DVSA_VGGT_ENGINE:
+      DVSA_VGGT_CHECKPOINT:
+      DVSA_VGGT_FPS:
+      DVSA_VGGT_MAX_FRAMES:
+      DVSA_VGGT_MAX_JOBS:
+      DVSA_VGGT_PRECISION:
+      DVSA_VGGT_VOXEL_SIZE:
+      DVSA_VGGT_REF:
+      DVSA_SEMANTIC_VGGT_SLAM_REF:
+      DVSA_VGGT_SAS_HOURS:
+      DVSA_VGGT_STAGE_TIMEOUT_S:
+      DVSA_VGGT_SEARCH_TIMEOUT_S:
+      DVSA_QWEN_ENABLED:
+      DVSA_QWEN_BACKEND:
+      DVSA_QWEN_API_KEY:
+      DVSA_QWEN_MODEL:
+      DVSA_ORTHOMOSAIC_AUTO:
+      DVSA_ORTHOMOSAIC_BACKEND:
+      DVSA_STORAGE_EVENT_TOKEN:
+      DVSA_WEBHOOK_ALLOW_INSECURE_LOCALHOST:
+
+volumes:
+  dvsa-cache:
