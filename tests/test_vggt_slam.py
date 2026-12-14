@@ -13,7 +13,7 @@ from django.test import override_settings
 from rest_framework.test import APIClient
 
 from apps.videos import vggt_slam
-from core.vggt_slam import keyframes, lineage
+from core.vggt_slam import aerial_tags, keyframes, lineage
 
 SCRIPTS = pathlib.Path(lineage.SCRIPTS_DIR)
 
@@ -124,6 +124,44 @@ class TestNavigationPipeline:
             assert abs(a @ b) < 1e-9
         assert np.linalg.norm(u) == pytest.approx(1) and np.linalg.norm(v) == pytest.approx(1)
 
+    def test_detailed_orthomosaic_is_aligned_with_the_grid_and_shows_the_path(self, nav, tmp_path):
+        # Flat ground at z = 0.55 (camera frame, normal towards the camera) with one red patch.
+        rng = np.random.default_rng(1)
+        n = 60000
+        pts = np.c_[rng.uniform(-1, 1, n), rng.uniform(-0.5, 0.5, n), np.full(n, 0.55)]
+        colors = np.full((n, 3), 90, dtype=np.uint8)
+        patch = (pts[:, 0] > 0.5) & (pts[:, 0] < 0.7) & (pts[:, 1] > 0.1) & (pts[:, 1] < 0.3)
+        colors[patch] = (200, 0, 0)
+        np.savez(tmp_path / "frame_0001.npz", pointcloud=pts.reshape(1, -1, 3), colors=colors.reshape(1, -1, 3),
+                 mask=np.ones((1, n), dtype=bool))
+        cams = [[-0.8, 0.0, 0.0], [0.0, 0.0, 0.0], [0.8, 0.0, 0.0]]
+        (tmp_path / "cameras.json").write_text(json.dumps({"cameras": [{"frame": f"frame_{i:04d}", "center": c}
+                                                                     for i, c in enumerate(cams, 1)]}))
+        plane = np.array([0.0, 0.0, -1.0, 0.55])
+        normal = plane[:3]
+        heights = pts @ normal + 0.55
+        g = nav.build_grid(pts, heights, normal, resolution=0.05, floor_tolerance=0.01, obstacle_height=0.025)
+        out = nav.detailed_ortho(str(tmp_path), plane, g, 0.05, ortho_res=600)
+        img, k = out["image"], out["scale"]
+        # k pixels per grid cell: same extent as occupancy_map.png, longest side ~600 px
+        assert img.shape[:2] == (g["n_rows"] * k, g["n_cols"] * k)
+        assert 500 <= max(img.shape[:2]) <= 700 and k > 1
+        assert out["keyframes"] == 3
+        # the red patch lands where the grid puts it (row 0 = max v, as in occupancy_map.png)
+        cell = 0.05 / k
+        u0, v0 = g["origin"]
+        centre = np.array([0.6, 0.2, 0.55])
+        x = int((centre @ g["u_axis"] - u0) / cell)
+        y = int(img.shape[0] - (centre @ g["v_axis"] - v0) / cell)
+        window = img[y - 6:y + 7, x - 6:x + 7].reshape(-1, 3)
+        painted = window[(window != 205).any(axis=1)]
+        assert len(painted) and (painted == (200, 0, 0)).all(axis=1).mean() > 0.9
+        # white flight path, green start dot, red end dot
+        white = (img == 255).all(axis=2)
+        assert white.sum() > 200
+        assert ((img[..., 1] == 200) & (img[..., 0] == 0)).any()
+        assert ((img[..., 0] == 220) & (img[..., 1] == 0)).any()
+
     def test_highest_point_paints_cell(self, nav):
         cell = np.array([0, 0, 1, 1, 1])
         height = np.array([0.1, 0.3, 0.2, 0.9, 0.5])
@@ -207,7 +245,11 @@ class TestPlan:
     def test_order_and_layout(self):
         stages = vggt_slam.plan(self.opts(), ["railway track"])
         assert [s["name"] for s in stages] == ["keyframes", "reconstruct", "occupancy", "clip_features",
-                                               "fuse", "navigation", "query:railway_track"]
+                                               "frame_features", "fuse", "navigation", "query:railway_track"]
+        ff = stages[4]
+        assert ff["deps"] == ["keyframes"] and ff["outputs"] == ["data/frame_features"]
+        assert ff["params"] == {"model": "ViT-L/14", "tags": aerial_tags.VERSION, "letterbox": True}
+        assert stages[-1]["deps"] == ["keyframes", "reconstruct", "clip_features", "fuse", "frame_features"]
         assert stages[-1]["outputs"] == ["output/railway_track"]
         assert stages[0]["outputs"] == ["data/keyframes"]
 
@@ -216,8 +258,9 @@ class TestPlan:
         b = self.fps(vggt_slam.plan(self.opts(voxel_size=0.004), ["car"]))
         changed = {k for k in a if a[k] != b[k]}
         assert changed == {"fuse", "navigation", "query:car"}
-        nav = vggt_slam.plan(self.opts(voxel_size=0.004), [])[5]
-        assert nav["params"] == {"voxel_size": 0.004, "resolution": 0.01}
+        nav = next(s for s in vggt_slam.plan(self.opts(voxel_size=0.004), []) if s["name"] == "navigation")
+        assert nav["params"] == {"voxel_size": 0.004, "resolution": 0.01, "ortho_res": 600, "trajectory": True}
+        assert nav["deps"] == ["fuse", "reconstruct"]  # the detailed orthomosaic_2d.png reads the point clouds
 
     def test_precision_change_reruns_reconstruction_onwards(self):
         a = self.fps(vggt_slam.plan(self.opts(), []))
@@ -248,7 +291,7 @@ class FakeBlob:
     def upload_blob(self, data, overwrite=True, content_settings=None):
         self.store[self.name] = data.read() if hasattr(data, "read") else data
 
-    def download_blob(self):
+    def download_blob(self, **kw):
         data = self.store[self.name]
         return mock.Mock(readall=lambda: data, readinto=lambda fh: fh.write(data))
 
@@ -268,6 +311,7 @@ STAGE_FILES = {
                                       "output/occupancy_grid.png", "output/scene_aligned.ply",
                                       "output/occupancy.json"],
     "extract_dense_clip.py": ["data/clip_features/frame_0001_clip.pt"],
+    "frame_features.py": ["data/frame_features/frame_embeddings.npz", "data/frame_features/frame_tags.json"],
     "lift_and_fuse.py": ["data/fused_semantic_pointcloud.npz"],
     "navigation_pipeline.py": ["data/navigation/occupancy_grid.npz", "data/navigation/navigation.json"],
 }
@@ -355,7 +399,7 @@ def job(monkeypatch, tmp_path):
 @pytest.mark.django_db
 class TestRunJob:
     ALL = ["keyframes", "reconstruct_onepass.py", "occupancy_from_pointclouds.py", "extract_dense_clip.py",
-           "lift_and_fuse.py", "navigation_pipeline.py"]
+           "frame_features.py", "lift_and_fuse.py", "navigation_pipeline.py"]
 
     def test_full_run_uploads_layout_and_manifest(self, job):
         out = job.run(queries=["railway track"], voxel_size=0.004)
@@ -363,7 +407,7 @@ class TestRunJob:
         assert job.ran() == self.ALL + ["query_and_visualize.py"]
         m = job.manifest()
         assert m["state"] == "completed" and m["params"]["voxel_size"] == 0.004
-        assert m["upstream"]["vggt"]["commit"] == "aaa" and m["lineage"]["scripts_version"] == "dvsa-2"
+        assert m["upstream"]["vggt"]["commit"] == "aaa" and m["lineage"]["scripts_version"] == "dvsa-4"
         assert all(s["status"] == "completed" for s in m["stages"].values())
         keys = set(job.container.store)
         for rel in ("data/keyframes/frame_0001.jpg", "data/pointclouds/frame_0001.npz",
@@ -382,10 +426,27 @@ class TestRunJob:
             assert args[script][args[script].index("--voxel_size") + 1] == "0.004", script
         nav = args["navigation_pipeline.py"]
         assert nav[nav.index("--resolution") + 1] == "0.01"
+        assert nav[nav.index("--pointclouds") + 1].endswith(os.path.join("data", "pointclouds"))
+        assert nav[nav.index("--ortho_res") + 1] == "600"
         assert args["reconstruct_onepass.py"][args["reconstruct_onepass.py"].index("--checkpoint") + 1] \
             == "facebook/VGGT-1B-Commercial"
         rec = args["reconstruct_onepass.py"]
         assert rec[rec.index("--precision") + 1] == "bf16"
+        ff = args["frame_features.py"]
+        assert ff[ff.index("--input_dir") + 1].endswith(os.path.join("data", "keyframes"))
+        assert ff[ff.index("--output_dir") + 1].endswith(os.path.join("data", "frame_features"))
+        q = args["query_and_visualize.py"]
+        assert q[q.index("--frame_features") + 1].endswith(os.path.join("frame_features", "frame_embeddings.npz"))
+
+    def test_existing_reconstruction_gets_frame_features_without_rebuilding(self, job):
+        job.run(queries=["car"])
+        job.ran()
+        m = job.manifest()
+        del m["stages"]["frame_features"]  # stored before the stage existed
+        job.container.store["5/images/17/vggt/vggt_slam.json"] = json.dumps(m).encode()
+        job.run(queries=["car"])
+        # only the new stage, and the query to add frame_matches; no reconstruction
+        assert job.ran() == ["frame_features.py", "query_and_visualize.py"]
 
     def test_retry_resumes_after_failed_stage(self, job):
         job.fail_on.add("lift_and_fuse.py")
@@ -399,6 +460,29 @@ class TestRunJob:
         assert job.run()["state"] == "completed"
         # fresh temp dir: completed inputs are restored from storage, not recomputed
         assert job.ran() == ["lift_and_fuse.py", "navigation_pipeline.py"]
+
+    def test_failed_rerun_keeps_the_stored_stage_searchable(self, job):
+        # Stored by an older pipeline whose reconstruct parameters differ from today's plan; the
+        # re-run fails (e.g. no GPU runtime on this host, Docker down): the stored outputs were
+        # never replaced, so the stage stays completed and the scene stays searchable.
+        job.run()
+        job.ran()
+        m = job.manifest()
+        m["stages"]["reconstruct"]["fingerprint"] = "older-pipeline"
+        job.container.store["5/images/17/vggt/vggt_slam.json"] = json.dumps(m).encode()
+        job.fail_on.add("reconstruct_onepass.py")
+        out = job.run()
+        assert out["state"] == "failed" and out["stage"] == "reconstruct"
+        rec = job.manifest()["stages"]["reconstruct"]
+        assert rec["status"] == "completed" and rec["fingerprint"] == "older-pipeline"
+        assert rec["files"] == ["data/pointclouds/frame_0001.npz"] and "exploded" in rec["rerun_error"]
+        assert vggt_slam.search_ready(job.manifest()) is None
+        assert "rerun_error" in vggt_slam.status("5", 17)["stages"]["reconstruct"]
+
+    def test_failed_first_run_is_still_failed(self, job):
+        job.fail_on.add("reconstruct_onepass.py")
+        job.run()
+        assert job.manifest()["stages"]["reconstruct"]["status"] == "failed"
 
     def test_new_voxel_size_or_query_runs_only_what_changed(self, job):
         job.run()
@@ -536,3 +620,103 @@ def test_stage_failure_leads_with_the_exception_line(tmp_path):
     ok = tmp_path / "ok.py"
     ok.write_text("print('fine')\n")
     assert vggt_slam.run_script(str(ok), [], cwd=str(tmp_path), pythonpath=[]) == "fine"
+
+
+def test_interrupted_download_leaves_no_file_that_looks_finished(tmp_path, monkeypatch):
+    class Broken:
+        def get_blob_client(self, name):
+            def readinto(fh):
+                fh.write(b"half")
+                raise TimeoutError("OperationTimedOut")
+            return mock.Mock(download_blob=lambda **kw: mock.Mock(readinto=readinto))
+
+    monkeypatch.setattr(vggt_slam, "_container_client", lambda cfg: Broken())
+    with pytest.raises(vggt_slam.DownloadFailed):
+        vggt_slam._download_files(None, "5/images/2/vggt", str(tmp_path), ["data/fused_semantic_pointcloud.npz"])
+    assert list((tmp_path / "data").iterdir()) == []  # neither the file nor a .part is left behind
+
+
+def test_one_unreadable_file_does_not_stop_the_other_downloads(tmp_path, monkeypatch):
+    bad = "data/pointclouds/frame_0037.npz"
+    names = ["data/pointclouds/frame_0036.npz", bad, "data/pointclouds/frame_0038.npz"]
+
+    class Flaky:
+        def get_blob_client(self, name):
+            def readinto(fh):
+                if name.endswith(bad):
+                    raise TimeoutError("Operation could not be completed within the specified time.")
+                fh.write(b"ok")
+            return mock.Mock(download_blob=lambda **kw: mock.Mock(readinto=readinto))
+
+    monkeypatch.setattr(vggt_slam, "_container_client", lambda cfg: Flaky())
+    with pytest.raises(vggt_slam.DownloadFailed) as err:
+        vggt_slam._download_files(None, "5/images/2/vggt", str(tmp_path), names)
+    assert list(err.value.failed) == [bad] and "frame_0037.npz" in str(err.value)
+    got = sorted(p.name for p in (tmp_path / "data" / "pointclouds").iterdir())
+    assert got == ["frame_0036.npz", "frame_0038.npz"]  # the neighbours are cached for the next try
+
+
+# ------------------------------------------------------------------- frame features + tags
+class TestAerialTags:
+    def test_term_is_matched_literally_with_simple_plurals(self):
+        assert aerial_tags.matching_tags("triangular parking garage") == ["parking garage"]
+        assert aerial_tags.matching_tags("Parking Garages") == ["parking garage"]
+        assert "garage" not in aerial_tags.TAGS and aerial_tags.matching_tags("garage") == ["parking garage"]
+        assert "bus" in aerial_tags.matching_tags("buses")
+        assert aerial_tags.matching_tags("submarine") == []
+        assert aerial_tags.matching_tags("") == []
+
+    def test_every_frame_with_a_matching_tag_is_returned(self):
+        frames = {"frames": [
+            {"frame": "frame_0001", "tags": [{"tag": "road", "score": 0.3, "prob": 0.5}]},
+            {"frame": "frame_0007", "tags": [{"tag": "tree", "score": 0.3, "prob": 0.5},
+                                             {"tag": "parking garage", "score": 0.2, "prob": 0.1}]},
+            {"frame": "frame_0002", "tags": [{"tag": "parking garage", "score": 0.3, "prob": 0.6}]},
+        ]}
+        hits = aerial_tags.match_frames("parking garage", frames)
+        assert [(h["frame"], h["rank"]) for h in hits] == [("frame_0002", 1), ("frame_0007", 2)]
+        assert aerial_tags.match_frames("parking garage", None) == []
+
+    def test_vocabulary_version_tracks_its_content(self):
+        assert len(set(aerial_tags.TAGS)) == len(aerial_tags.TAGS) and len(aerial_tags.VERSION) == 12
+
+
+class TestFrameFeaturesScript:
+    @pytest.fixture
+    def ff(self):
+        return _load_script("frame_features.py")
+
+    def test_letterbox_keeps_the_whole_frame(self, ff):
+        from PIL import Image
+
+        img = Image.new("RGB", (1280, 720), (255, 255, 255))
+        out = ff.letterbox(img)
+        assert out.size == (224, 224)
+        px = out.load()
+        assert px[0, 112] == (255, 255, 255) and px[223, 112] == (255, 255, 255)  # both edges kept
+        assert px[112, 0] == (0, 0, 0) and px[112, 223] == (0, 0, 0)  # padding above and below
+
+    def test_top_tags_rank_by_cosine_with_probabilities(self, ff):
+        emb = np.array([[1.0, 0.0], [0.0, 1.0]], np.float32)
+        tag_emb = np.array([[0.9, 0.1], [0.1, 0.9], [0.5, 0.5]], np.float32)
+        out = ff.top_tags(emb, tag_emb, ("a", "b", "c"), top_k=2)
+        assert [t["tag"] for t in out[0]] == ["a", "c"] and [t["tag"] for t in out[1]] == ["b", "c"]
+        assert out[0][0]["prob"] > out[0][1]["prob"] and abs(out[0][0]["score"] - 0.9) < 1e-6
+
+    def test_frames_sort_numerically(self, ff, tmp_path):
+        for n in ("frame_0010.jpg", "frame_0002.jpg", "frame_0001.png"):
+            (tmp_path / n).write_bytes(b"")
+        assert [ff.frame_id(p) for p in ff.keyframe_paths(str(tmp_path))] == ["frame_0001", "frame_0002", "frame_0010"]
+
+
+def test_query_script_ranks_whole_frames_by_dot_product(tmp_path):
+    tree = ast.parse((SCRIPTS / "query_and_visualize.py").read_text(encoding="utf-8"))
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "frame_matches")
+    ns = {"np": np, "os": os}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "fm", "exec"), ns)
+    emb = np.array([[0.0, 1.0], [1.0, 0.0], [0.6, 0.8]], np.float16)
+    path = tmp_path / "frame_embeddings.npz"
+    np.savez(path, frame_ids=np.array(["frame_0001", "frame_0002", "frame_0003"]), embeddings=emb)
+    out = ns["frame_matches"](str(path), np.array([1.0, 0.0], np.float32), 2)
+    assert [(m["frame_id"], m["rank"]) for m in out] == [("frame_0002", 1), ("frame_0003", 2)]
+    assert ns["frame_matches"](str(tmp_path / "missing.npz"), np.array([1.0, 0.0]), 2) == []

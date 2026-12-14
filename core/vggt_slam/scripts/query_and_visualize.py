@@ -34,7 +34,7 @@ Lineage
 -------
 Origin   : https://github.com/Nitai7846/semantic-vggt-slam/blob/d2367570d99bd2990da5215bb83e8cb1c312aff7/scripts/query_and_visualize.py
            sha256 (LF) 1347f176c3f071470f211b72326dce3ed3ed8a5d2001b32bdea319be722eed4b
-Version  : dvsa-1
+Version  : dvsa-4
 Changes  :
   1. ``--voxel_size`` replaces the hard-coded ``VOXEL_SIZE`` (0.02 upstream, 0.004 in the
      owner's copy); it must equal the voxel size used by lift_and_fuse.py.
@@ -44,6 +44,10 @@ Changes  :
      green) and ``result.json`` (counts, clusters, guide frames, centroid).
   4. The output folder name is the query lower-cased with anything but ``[a-z0-9_-]``
      replaced by ``_`` (queries come from API requests).
+  5. (dvsa-4) Optional ``--frame_features``: ``result.json`` gains ``frame_matches``, the top
+     ``--top_frame_matches`` keyframes by the dot product of their whole-frame CLIP vector with
+     the query's text vector (same text vector, no prompt wording). Without the flag the output
+     is unchanged.
 """
 
 import os
@@ -88,6 +92,22 @@ def largest_connected_region(sim_map, top_frac=0.15):
     return max((int(np.sum(lbl == i)) for i in range(1, n + 1)), default=0)
 
 
+def frame_matches(path, text_feat, top_n):
+    """Keyframes ranked by the dot product of the whole-frame CLIP vector with the text vector.
+
+    Whole-frame vectors (``frame_features.py``) come from CLIP's own image head, so unlike the
+    dense patch features above their similarity is not inverted. Every stored keyframe is scored.
+    """
+    if not path or not os.path.isfile(path):
+        return []
+    data = np.load(path)
+    emb = data["embeddings"].astype(np.float32)
+    scores = emb @ text_feat.astype(np.float32)
+    order = np.argsort(-scores)[:top_n]
+    return [dict(frame_id=str(data["frame_ids"][i]), score=round(float(scores[i]), 4),
+                 rank=int(r + 1)) for r, i in enumerate(order)]
+
+
 def positions_to_voxel_keys(pos, vs):
     idx = np.floor(pos / vs).astype(np.int32)
     return set(map(tuple, idx))
@@ -112,6 +132,9 @@ def main():
     p.add_argument("--dbscan_min",      type=int,   default=5)
     p.add_argument("--merge_dist",      type=float, default=0.4)
     p.add_argument("--top_heatmap_frames", type=int, default=20)
+    p.add_argument("--frame_features", default=None,
+                   help="frame_embeddings.npz from frame_features.py (adds frame_matches)")
+    p.add_argument("--top_frame_matches", type=int, default=5)
     p.add_argument("--no_visualize",    action="store_true",
                    help="Accepted for compatibility; always headless")
     args = p.parse_args()
@@ -273,6 +296,10 @@ def main():
                   clusters=clusters, best_cluster=int(best_lbl), merged_clusters=sorted(int(m) for m in merged),
                   selected_points=int(len(c_gidx)), centroid=[float(v) for v in wc] if len(c_gidx) else None,
                   guide_frames=sorted(guide_ids), heatmaps=sorted(os.listdir(hm_dir)))
+    if args.frame_features:
+        result["frame_matches"] = frame_matches(args.frame_features, text_feat, args.top_frame_matches)
+        print(f"[FRAMES] whole-frame dot product: "
+              + ", ".join(f"{m['frame_id']} {m['score']:.3f}" for m in result["frame_matches"][:5]))
     with open(os.path.join(debug_dir, "result.json"), "w", encoding="utf-8") as fh:
         json.dump(result, fh, indent=1)
     print(f"[DONE] {debug_dir}/result.json, highlight.ply")

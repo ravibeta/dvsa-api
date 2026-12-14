@@ -7,6 +7,7 @@ every artefact next to the video's frames, in semantic-vggt-slam's own layout::
     {account_id}/images/{video_pk}/vggt/data/keyframes/frame_0001.jpg ...
     {account_id}/images/{video_pk}/vggt/data/pointclouds/frame_0001.npz ...
     {account_id}/images/{video_pk}/vggt/data/clip_features/frame_0001_clip.pt ...
+    {account_id}/images/{video_pk}/vggt/data/frame_features/{frame_embeddings.npz,frame_tags.json}
     {account_id}/images/{video_pk}/vggt/data/fused_semantic_pointcloud.npz
     {account_id}/images/{video_pk}/vggt/data/navigation/{floor_plane,occupancy_grid}.npz, exports/...
     {account_id}/images/{video_pk}/vggt/output/{orthomosaic_approx,orthomosaic_approx_trajectory,occupancy_grid}.png,
@@ -14,7 +15,8 @@ every artefact next to the video's frames, in semantic-vggt-slam's own layout::
     {account_id}/images/{video_pk}/vggt/output/<search_term>/heatmaps/*.png, result.json, highlight.ply
 
 Stages (in order): ``keyframes`` -> ``reconstruct`` (engine) -> ``occupancy`` -> ``clip_features``
--> ``fuse`` -> ``navigation`` -> ``query:<term>`` per search term. Each stage has a fingerprint of
+-> ``frame_features`` (one whole-frame CLIP vector + fixed aerial tags per keyframe) -> ``fuse`` ->
+``navigation`` -> ``query:<term>`` per search term. Each stage has a fingerprint of
 its parameters and of the stages it depends on. The manifest is uploaded after every stage, so a
 retry resumes at the first stage that is missing, failed or has a different fingerprint (a new
 ``voxel_size`` re-runs ``fuse`` onwards; a new search term runs only that query).
@@ -45,6 +47,7 @@ from django.conf import settings
 from django.core.cache import cache
 
 from core.azure.config import AzureEnvironmentConfig
+from core.vggt_slam import aerial_tags
 
 logger = logging.getLogger("apps.videos")
 
@@ -52,6 +55,9 @@ QUEUED, RUNNING, COMPLETED, FAILED, NONE = "queued", "running", "completed", "fa
 MANIFEST = "vggt_slam.json"
 ENGINES = {"onepass": "reconstruct_onepass.py"}  # "slam" (VGGT-SLAM 2.0) is reserved for later
 CLIP_MODEL = "ViT-L/14"
+FRAME_FEATURES_DIR = "data/frame_features"
+FRAME_EMBEDDINGS = f"{FRAME_FEATURES_DIR}/frame_embeddings.npz"
+FRAME_TAGS = f"{FRAME_FEATURES_DIR}/frame_tags.json"
 _STATE_TTL = 24 * 3600
 _LOG_TAIL = 15
 
@@ -156,13 +162,16 @@ def plan(opts: Dict[str, Any], queries: List[str]) -> List[Dict[str, Any]]:
          ["output/orthomosaic_approx.png", "output/orthomosaic_approx_trajectory.png", "output/occupancy_grid.png",
           "output/scene_aligned.ply", "output/occupancy.json"]),
         ("clip_features", {"model": CLIP_MODEL}, ["keyframes"], ["data/clip_features"]),
+        ("frame_features", {"model": CLIP_MODEL, "tags": aerial_tags.VERSION, "letterbox": True}, ["keyframes"],
+         [FRAME_FEATURES_DIR]),
         ("fuse", {"voxel_size": vs}, ["reconstruct", "clip_features"], ["data/fused_semantic_pointcloud.npz"]),
-        ("navigation", {"voxel_size": vs, "resolution": round(2.5 * vs, 6)}, ["fuse"], ["data/navigation"]),
+        ("navigation", {"voxel_size": vs, "resolution": round(2.5 * vs, 6), "ortho_res": 600,
+                        "trajectory": True}, ["fuse", "reconstruct"], ["data/navigation"]),
     ]
     for q in queries:
         slug = query_slug(q)
         specs.append((f"query:{slug}", {"query": q, "voxel_size": vs},
-                      ["keyframes", "reconstruct", "clip_features", "fuse"], [f"output/{slug}"]))
+                      ["keyframes", "reconstruct", "clip_features", "fuse", "frame_features"], [f"output/{slug}"]))
     fps: Dict[str, str] = {}
     out = []
     for name, params, deps, outputs in specs:
@@ -242,15 +251,37 @@ def _upload_paths(config, prefix: str, work_dir: str, rel_paths: List[str]) -> L
     return uploaded
 
 
+class DownloadFailed(RuntimeError):
+    """Some stored files could not be downloaded; the rest were, and stay cached for the next try."""
+
+    def __init__(self, failed: Dict[str, str]):
+        self.failed = failed
+        names = ", ".join(sorted(failed))
+        super().__init__(f"could not download {len(failed)} stored file(s): {names}")
+
+
 def _download_files(config, prefix: str, work_dir: str, rel_files: List[str]) -> None:
+    """Download each missing file. One failing file does not stop the others; failures are raised together."""
     container = _container_client(config)
+    failed: Dict[str, str] = {}
     for name in rel_files:
         path = os.path.join(work_dir, *name.split("/"))
         if os.path.isfile(path):
             continue
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as fh:
-            container.get_blob_client(f"{prefix}/{name}").download_blob().readinto(fh)
+        part = f"{path}.part"  # a download cut short must not look like a finished file next time
+        try:
+            with open(part, "wb") as fh:
+                container.get_blob_client(f"{prefix}/{name}").download_blob(max_concurrency=4).readinto(fh)
+            os.replace(part, path)
+        except Exception as exc:  # noqa: BLE001
+            failed[name] = f"{type(exc).__name__}: {str(exc)[:200]}"
+            logger.warning("vggt download of %s/%s failed: %s", prefix, name, failed[name])
+        finally:
+            if os.path.exists(part):
+                os.remove(part)
+    if failed:
+        raise DownloadFailed(failed)
 
 
 def _save_manifest(config, prefix: str, work_dir: str, manifest: Dict[str, Any]) -> None:
@@ -271,7 +302,7 @@ def result_urls(config: AzureEnvironmentConfig, account_id, video_pk, manifest: 
               "data/navigation/occupancy_grid.png", "data/navigation/navigation.json",
               "data/navigation/exports/occupancy_map.png", "data/navigation/exports/occupancy_map.pgm",
               "data/navigation/exports/occupancy_map.yaml", "data/navigation/exports/orthomosaic_2d.png",
-              "data/navigation/exports/orthomosaic_occupancy_overlay.png"}
+              "data/navigation/exports/orthomosaic_occupancy_overlay.png", FRAME_TAGS, FRAME_EMBEDDINGS}
     names = {MANIFEST} if manifest else set()
     for name, st in (manifest.get("stages") or {}).items():
         if st.get("status") != COMPLETED:
@@ -348,6 +379,12 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
         return script("extract_dense_clip.py",
                       ["--input_dir", p("data", "keyframes"), "--output_dir", p("data", "clip_features")])
 
+    def _frame_features(spec):
+        shutil.rmtree(p(*FRAME_FEATURES_DIR.split("/")), ignore_errors=True)
+        return script("frame_features.py",
+                      ["--input_dir", p("data", "keyframes"), "--output_dir", p(*FRAME_FEATURES_DIR.split("/"))],
+                      [str(settings.BASE_DIR)])  # imports core.vggt_slam.aerial_tags
+
     def _fuse(spec):
         upstream = ctx["checkouts"]["semantic-vggt-slam"]["path"]
         return {"log_tail": run_script(
@@ -361,19 +398,33 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
         return script("navigation_pipeline.py",
                       ["--fused", p("data", "fused_semantic_pointcloud.npz"), "--output_dir", p("data", "navigation"),
                        "--voxel_size", str(spec["params"]["voxel_size"]),
-                       "--resolution", str(spec["params"]["resolution"])])
+                       "--resolution", str(spec["params"]["resolution"]),
+                       "--pointclouds", p("data", "pointclouds"), "--ortho_res", str(spec["params"]["ortho_res"])])
 
     def _query(spec):
         prm = spec["params"]
         shutil.rmtree(p("output", query_slug(prm["query"])), ignore_errors=True)
-        return script("query_and_visualize.py",
-                      ["--fused", p("data", "fused_semantic_pointcloud.npz"), "--pt_dir", p("data", "clip_features"),
-                       "--kf_dir", p("data", "keyframes"), "--npz_dir", p("data", "pointclouds"),
-                       "--query", prm["query"], "--output_dir", p("output"),
-                       "--voxel_size", str(prm["voxel_size"]), "--no_visualize"])
+        return script("query_and_visualize.py", query_args(w, prm["query"], p("output"), prm["voxel_size"]))
 
     return {"keyframes": _keyframes, "reconstruct": _reconstruct, "occupancy": _occupancy,
-            "clip_features": _clip, "fuse": _fuse, "navigation": _navigation, "query": _query}
+            "clip_features": _clip, "frame_features": _frame_features, "fuse": _fuse, "navigation": _navigation,
+            "query": _query}
+
+
+def query_args(root: str, term: str, output_dir: str, voxel_size) -> List[str]:
+    """Arguments of query_and_visualize.py over the inputs under ``root``.
+
+    ``--frame_features`` is passed only when the whole-frame vectors exist, so a reconstruction
+    made before the ``frame_features`` stage is searched exactly as before.
+    """
+    p = lambda *parts: os.path.join(root, *parts)  # noqa: E731
+    args = ["--fused", p("data", "fused_semantic_pointcloud.npz"), "--pt_dir", p("data", "clip_features"),
+            "--kf_dir", p("data", "keyframes"), "--npz_dir", p("data", "pointclouds"),
+            "--query", term, "--output_dir", output_dir, "--voxel_size", str(voxel_size), "--no_visualize"]
+    emb = p(*FRAME_EMBEDDINGS.split("/"))
+    if os.path.isfile(emb):
+        args += ["--frame_features", emb]
+    return args
 
 
 def _summary_file(work_dir: str, spec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -416,6 +467,7 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
     persistent_root = str(_setting("DVSA_VGGT_WORK_DIR", ""))
     work_dir = None
     manifest: Dict[str, Any] = {}
+    previous: Dict[str, Optional[Dict[str, Any]]] = {}  # stage records before this run replaced them
     current = None
     config = None
     prefix = blob_prefix(account_id, video_pk)
@@ -474,6 +526,7 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
                 if _stage_done(manifest, spec) and not executed.intersection(spec["deps"]):
                     continue
                 executed.add(current)
+                previous[current] = manifest["stages"].get(current)
                 for dep in spec["deps"]:
                     if _stage_done(manifest, by_name[dep]):
                         ensure_local(dep)
@@ -484,6 +537,7 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
                 _save_manifest(config, prefix, work_dir, manifest)
                 runner = runners["query" if current.startswith("query:") else current]
                 result = runner(spec) or {}
+                previous.pop(current, None)  # uploading replaces the stored outputs
                 files = _upload_paths(config, prefix, work_dir, spec["outputs"])
                 manifest["stages"][current].update(
                     status=COMPLETED, completed_at=_now(), seconds=round(time.perf_counter() - t0, 2),
@@ -502,7 +556,14 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
                        "unavailable" if unavailable else "failed", current, exc)
         if manifest and config is not None and work_dir:
             try:
-                if current and current in manifest.get("stages", {}):
+                old = previous.get(current) if current else None
+                if old and old.get("status") == COMPLETED and old.get("files"):
+                    # A re-run (e.g. a newer pipeline version on a host without the GPU runtime)
+                    # failed before uploading anything, so the stored outputs are intact and stay
+                    # usable (searches, chat). Keep the completed record; note the failure beside it.
+                    manifest["stages"][current] = {**old, "rerun_error": str(exc)[:1000],
+                                                   "rerun_failed_at": _now()}
+                elif current and current in manifest.get("stages", {}):
                     manifest["stages"][current].update(status=FAILED, error=str(exc)[:1000])
                 manifest.update(state=FAILED, error=str(exc)[:1000])
                 _save_manifest(config, prefix, work_dir, manifest)
@@ -533,7 +594,8 @@ def status(account_id, video_pk, config: Optional[AzureEnvironmentConfig] = None
         if manifest.get("error"):
             state.setdefault("reason", manifest["error"])
     state["blob_prefix"] = blob_prefix(account_id, video_pk)
-    state["stages"] = {n: {k: s.get(k) for k in ("status", "seconds", "summary", "error") if s.get(k) is not None}
+    state["stages"] = {n: {k: s.get(k) for k in ("status", "seconds", "summary", "error", "rerun_error")
+                           if s.get(k) is not None}
                        for n, s in (manifest.get("stages") or {}).items()}
     state["params"] = manifest.get("params")
     state["upstream"] = manifest.get("upstream")
@@ -594,6 +656,8 @@ def start_job(account_id, video_pk, source_url: Optional[str], *, voxel_size: Op
 # in a worker thread against inputs cached in the system temp folder (last few videos only),
 # then stores ``output/<term>/`` plus a ``query.json`` fingerprint next to the job's outputs.
 SEARCH_CORE_STAGES = ("keyframes", "reconstruct", "clip_features", "fuse")
+# Used when completed; a reconstruction made before they existed is searched exactly as before.
+SEARCH_OPTIONAL_STAGES = ("frame_features",)
 _SEARCH_CACHE_VIDEOS = 2
 _SEARCH_SIDECAR = "query.json"
 _search_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="vggt-search")
@@ -616,18 +680,38 @@ def _manifest_options(manifest: Dict[str, Any]) -> Dict[str, Any]:
     return opts
 
 
-def _search_spec(opts: Dict[str, Any], term: str) -> Dict[str, Any]:
-    return plan(opts, [term])[-1]
+def _search_spec(opts: Dict[str, Any], term: str, manifest: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The query stage for ``term``, fingerprinted on the stored reconstruction's own stages.
+
+    A pipeline change that adds an output (e.g. ``cameras.json``) changes the planned fingerprints
+    but not the stored point clouds, CLIP features or fused cloud a search reads; using the
+    stored fingerprints keeps older reconstructions searchable and their stored results valid.
+    """
+    spec = plan(opts, [term])[-1]
+    if not manifest:
+        return spec
+    stages = manifest.get("stages") or {}
+    # An optional input that was never built is not a dependency of this search: the fingerprint
+    # then equals the one stored before that input existed, so earlier results stay valid.
+    deps = [d for d in spec["deps"]
+            if d not in SEARCH_OPTIONAL_STAGES or (stages.get(d) or {}).get("status") == COMPLETED]
+    stored = {d: (stages.get(d) or {}).get("fingerprint") for d in deps}
+    if all(stored.values()):
+        spec = {**spec, "deps": deps, "fingerprint": _fingerprint(spec["name"], spec["params"], deps, stored)}
+    return spec
 
 
 def search_ready(manifest: Dict[str, Any], opts: Optional[Dict[str, Any]] = None) -> Optional[str]:
-    """``None`` when the stages a text search needs are complete, else why not."""
+    """``None`` when the stages a text search needs are complete, else why not.
+
+    Only completion counts: a search reads the stored outputs of these stages, which stay valid
+    when a later pipeline version adds outputs (and so new fingerprints) to them.
+    """
     if not manifest:
         return "no 3D reconstruction exists for this video"
-    opts = opts or _manifest_options(manifest)
-    stages = {s["name"]: s for s in plan(opts, [])}
+    stored = manifest.get("stages") or {}
     for name in SEARCH_CORE_STAGES:
-        if not _stage_done(manifest, stages[name]):
+        if (stored.get(name) or {}).get("status") != COMPLETED:
             return f"the 3D reconstruction is not finished (stage {name})"
     return None
 
@@ -654,6 +738,9 @@ def _summarize_search(term: str, slug: str, data: Dict[str, Any], manifest: Dict
                       files: List[str], cached: bool) -> Dict[str, Any]:
     kf = ((manifest.get("stages") or {}).get("keyframes") or {}).get("summary") or {}
     interval, duration = kf.get("interval_s"), kf.get("duration_s")
+    frame_matches = [{"frame": m["frame_id"], "t": _frame_time(m["frame_id"], interval),
+                      "score": m.get("score"), "rank": m.get("rank")}
+                     for m in data.get("frame_matches") or [] if m.get("frame_id")]
     matches = []
     for name in data.get("heatmaps") or []:
         m = _HEATMAP_RE.match(name)
@@ -664,7 +751,21 @@ def _summarize_search(term: str, slug: str, data: Dict[str, Any], manifest: Dict
     return {"term": term, "slug": slug, "state": COMPLETED, "cached": cached,
             "highlighted": data.get("highlighted"), "selected_points": data.get("selected_points"),
             "centroid": data.get("centroid"), "guide_frames": data.get("guide_frames") or [],
-            "matches": matches, "interval_s": interval, "duration_s": duration, "files": files}
+            "matches": matches, "frame_matches": frame_matches, "interval_s": interval, "duration_s": duration,
+            "files": files}
+
+
+def _stored_frame_tags(config, prefix: str, manifest: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    st = (manifest.get("stages") or {}).get("frame_features") or {}
+    if st.get("status") != COMPLETED or FRAME_TAGS not in (st.get("files") or []):
+        return None
+    return _read_blob_json(config, f"{prefix}/{FRAME_TAGS}")
+
+
+def tag_matches(term: str, frame_tags: Optional[Dict[str, Any]], manifest: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Keyframes whose stored aerial tags match ``term`` (every one, even a single frame), with times."""
+    interval = (((manifest.get("stages") or {}).get("keyframes") or {}).get("summary") or {}).get("interval_s")
+    return [{**m, "t": _frame_time(m["frame"], interval)} for m in aerial_tags.match_frames(term, frame_tags)]
 
 
 def _cached_search(config, prefix: str, manifest: Dict[str, Any], spec: Dict[str, Any],
@@ -714,24 +815,21 @@ def _run_search(config, account_id, video_pk, manifest: Dict[str, Any], opts: Di
 
     prefix = blob_prefix(account_id, video_pk)
     slug = query_slug(term)
-    stages = {s["name"]: s for s in plan(opts, [])}
-    key = f"{account_id}-{video_pk}-{stages['fuse']['fingerprint']}"
+    key = f"{account_id}-{video_pk}-{manifest['stages']['fuse']['fingerprint']}"
     root = _search_cache_root()
     cache_dir = os.path.join(root, key)
     with _cache_lock(key):
         os.makedirs(cache_dir, exist_ok=True)
-        for name in SEARCH_CORE_STAGES:
-            _download_files(config, prefix, cache_dir, manifest["stages"][name].get("files") or [])
+        for name in SEARCH_CORE_STAGES + SEARCH_OPTIONAL_STAGES:
+            st = manifest["stages"].get(name) or {}
+            if st.get("status") == COMPLETED:
+                _download_files(config, prefix, cache_dir, st.get("files") or [])
         os.utime(cache_dir)
     _prune_search_cache(root, keep=key)
     work = tempfile.mkdtemp(prefix="query-", dir=cache_dir)
     try:
-        p = lambda *parts: os.path.join(cache_dir, *parts)  # noqa: E731
         run_script(lineage.script_path("query_and_visualize.py"),
-                   ["--fused", p("data", "fused_semantic_pointcloud.npz"), "--pt_dir", p("data", "clip_features"),
-                    "--kf_dir", p("data", "keyframes"), "--npz_dir", p("data", "pointclouds"),
-                    "--query", term, "--output_dir", os.path.join(work, "output"),
-                    "--voxel_size", str(opts["voxel_size"]), "--no_visualize"],
+                   query_args(cache_dir, term, os.path.join(work, "output"), opts["voxel_size"]),
                    cwd=cache_dir, pythonpath=[])
         out_dir = os.path.join(work, "output", slug)
         with open(os.path.join(out_dir, "result.json"), encoding="utf-8") as fh:
@@ -793,7 +891,7 @@ def search(account_id, video_pk, terms: List[str], *, timeout_s: Optional[float]
         if not manifest:
             out[term] = {"term": term, "state": "unavailable", "reason": search_ready(manifest)}
             continue
-        spec = _search_spec(opts, term)
+        spec = _search_spec(opts, term, manifest)
         cached = _cached_search(config, prefix, manifest, spec, term)
         if cached:
             out[term] = cached
@@ -812,6 +910,12 @@ def search(account_id, video_pk, terms: List[str], *, timeout_s: Optional[float]
         except Exception as exc:  # noqa: BLE001
             logger.warning("vggt search %r for video %s failed: %s", term, video_pk, exc)
             out[term] = {"term": term, "state": FAILED, "reason": str(exc)[:500]}
+    # Tag matches are plain lookups in stored data: they come back whatever happened to the 3D
+    # search (still running, runtime missing, an input unreadable), so a frame is never missed.
+    frame_tags = _stored_frame_tags(config, prefix, manifest) if manifest else None
+    if frame_tags:
+        for term, res in out.items():
+            res["tag_matches"] = tag_matches(term, frame_tags, manifest)
     for res in out.values():
         if res.get("state") == COMPLETED and res.get("matches"):
             try:
@@ -827,16 +931,17 @@ def search(account_id, video_pk, terms: List[str], *, timeout_s: Optional[float]
 def format_search_answer(term: str, res: Dict[str, Any]) -> Optional[str]:
     """Plain-language answer for one search result, in flight time (no metric scale), or ``None``."""
     state = res.get("state")
+    tags = _tag_sentence(res.get("tag_matches"))
     if state == RUNNING:
         return (f"A 3D map search for “{term}” has started for this video; ask again in about a "
-                f"minute to get where it appears.")
+                f"minute to get where it appears." + (f" Meanwhile, {tags}" if tags else ""))
     if state != COMPLETED:
-        return None
+        return f"In this video's keyframes, {tags}" if tags else None
     matches = [m for m in res.get("matches") or [] if m.get("t") is not None]
     duration = res.get("duration_s")
     if not matches:
         return (f"In the 3D semantic map of this video there is no strong visual match for “{term}” "
-                f"in the sampled keyframes.")
+                f"in the sampled keyframes." + (f" However, {tags}" if tags else ""))
     best = matches[0]
     others = ", ".join(f"{_frame_label(m)} (≈{m['t']:g} s)" for m in matches[1:3])
     first = min(matches[:3], key=lambda m: m["t"])
@@ -849,8 +954,20 @@ def format_search_answer(term: str, res: Dict[str, Any]) -> Optional[str]:
         text += f"Its first strong appearance is about {first['t']:g} s from the start. "
     if res.get("selected_points"):
         text += f"It matched {res['selected_points']} points of the reconstructed scene. "
+    if tags:
+        text += tags[0].upper() + tags[1:] + " "
     text += ("Distances in metres need drone telemetry, so the position is given in flight time.")
     return text
+
+
+def _tag_sentence(tag_hits: Optional[List[Dict[str, Any]]]) -> Optional[str]:
+    """``the frame tags show “parking garage” in keyframe 12 (≈8.8 s) …`` or ``None``."""
+    hits = [m for m in tag_hits or [] if m.get("t") is not None]
+    if not hits:
+        return None
+    shown = ", ".join(f"{_frame_label(m)} (≈{m['t']:g} s)" for m in sorted(hits[:3], key=lambda m: m["t"]))
+    more = f", {len(hits)} keyframes in all" if len(hits) > 3 else ""
+    return f"the frame tags show “{hits[0]['tag']}” in {shown}{more}."
 
 
 def _frame_label(match: Dict[str, Any]) -> str:

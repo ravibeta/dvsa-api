@@ -1,4 +1,4 @@
-# Pipeline script lineage (scripts version `dvsa-2`)
+# Pipeline script lineage (scripts version `dvsa-4`)
 
 Every script used by `/api/v1/videos/vggt-slam/`, where it came from, and what dvsa-api
 changed. The machine-readable copy is `core/vggt_slam/lineage.py`; each job records the upstream
@@ -34,6 +34,7 @@ Origin: [`scripts/query_and_visualize.py@d236757`](https://github.com/Nitai7846/
 2. Frame numbers are parsed from the digits of the id. `float("frame_0001")` raised an error upstream, and the sort key put every frame last. The owner's copy fixed the first problem only.
 3. Headless only: the Open3D viewer is replaced by `highlight.ply` and `result.json`.
 4. The output folder name is the query with anything outside `[a-z0-9_-]` replaced, because queries come from API requests.
+5. (dvsa-4) Optional `--frame_features`: `result.json` gains `frame_matches`, the top keyframes by the dot product of each whole-frame CLIP vector with the query's own text vector. The similarity is not inverted, because these vectors come from CLIP's image head, and no prompt wording is added. Without the flag the output is unchanged.
 
 ### `navigation_pipeline.py` (merged and pruned)
 Origins:
@@ -49,6 +50,7 @@ Not used: `step_3_a_star.py` (needs start and goal points), `step_4_3d_path.py` 
 4. A cell is occupied when any of its points is more than `--obstacle_height` (0.025) above the floor. It is free when it holds floor inliers and isn't occupied.
 5. `--resolution` defaults to 2.5 × `--voxel_size`, the same ratio as upstream's 0.05 / 0.02.
 6. The colour loop is vectorised, and the job writes `navigation.json`.
+7. (dvsa-3) `exports/orthomosaic_2d.png` was painted from the fused voxels at the grid resolution, which gave 36×27 px for a 307 s flight. With `--pointclouds` it is painted from the dense per-keyframe points over the same floor extent at `k` pixels per grid cell (longest side about `--ortho_res`, default 600), so it stays aligned with `occupancy_map.png` scaled by `k`. When `cameras.json` exists, the flight path is drawn on it: a white line with a green start dot and a red end dot. The overlay and the ROS exports keep the grid resolution.
 
 ### `reconstruct_onepass.py` (engine `onepass`)
 Origin: the owner's `export_vggt_to_semantic_slam.py`, sha256 `0d0cedd328a320946e3699d4e51d295a3e78e00e969d6c0b28389b1ea18e8d66`
@@ -69,6 +71,15 @@ Origin: the owner's `video_to_occupancy.py`, sha256 `29daf4c3b0949a837775534e7ca
 5. (dvsa-2) Flight path: the camera centres from `cameras.json` go through the same ground alignment and pixel mapping as the points, and are drawn as a solid white line (green dot = first keyframe, red dot = last) on a copy of the orthomosaic, `orthomosaic_approx_trajectory.png`. `orthomosaic_approx.png` is unchanged.
 
 Known caveat, kept as tested: `scene_aligned.ply` holds the cleaned cloud *before* plane alignment.
+
+## dvsa-api scripts (no upstream)
+
+### `frame_features.py` (dvsa-4)
+Stage `frame_features` runs this script once per reconstruction. It reads only the keyframes. For each keyframe it saves:
+- **A whole-frame vector.** A CLIP ViT-L/14 image vector (768 values, L2-normalised, float16) goes in `data/frame_features/frame_embeddings.npz`. The frame is letterboxed onto a square instead of CLIP's centre crop, which would drop the edges of a 16:9 frame.
+- **Aerial tags.** Each frame is scored against the fixed vocabulary in `core/vggt_slam/aerial_tags.py` (92 tags in the form "an aerial photo of …"). The best 10 tags, with cosine score and softmax probability, go in `data/frame_features/frame_tags.json`.
+
+A search matches its term against every frame's stored tags literally, ignoring case and simple plurals; the term is never rewritten. Every matching keyframe is returned as `tag_matches`, even when the term matches in only one frame.
 
 ## Planned: engine `slam` (VGGT-SLAM 2.0)
 Not implemented. See the project notes on licensing. MIT-SPARK's `VGGT_SPARK` fork is CC-BY-NC-4.0, and SALAD loop closure is GPL-3.0.

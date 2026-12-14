@@ -25,7 +25,14 @@ from core.azure.agents import FoundryAgents, extract_search_phrase, search_servi
     ("Where is the red car?", "red car"),
     ("Can you see a footbridge over the tracks", "footbridge"),
     ("Provide a complete analysis of this drone video: describe the scene.", None),
-    ("How many trucks?", None),
+    ("How many trucks?", "trucks"),
+    ("How many buildings are encountered in this video?", "buildings"),
+    ("where is the factory?", "factory"),
+    # descriptive detail is kept; CLIP matches the whole description better than the head noun
+    ("How far away from the start is a parking garage with cars on rooftop", "parking garage with cars on rooftop"),
+    ("How far away from the start is a building with circular roof structure?",
+     "building with circular roof structure"),
+    ("How big is the triangular parking garage?", "triangular parking garage"),
 ])
 def test_heuristic_phrase(question, phrase):
     assert agents_mod._heuristic_phrase(question) == phrase
@@ -168,7 +175,7 @@ class FakeBlob:
     def upload_blob(self, data, overwrite=True, content_settings=None):
         self.store[self.name] = data.read() if hasattr(data, "read") else data
 
-    def download_blob(self):
+    def download_blob(self, **kw):
         data = self.store[self.name]
         return mock.Mock(readall=lambda: data, readinto=lambda fh: fh.write(data))
 
@@ -221,8 +228,13 @@ def store(monkeypatch, tmp_path):
         term = args[args.index("--query") + 1]
         out = os.path.join(args[args.index("--output_dir") + 1], vggt_slam.query_slug(term))
         os.makedirs(os.path.join(out, "heatmaps"), exist_ok=True)
+        extra = {}
+        if "--frame_features" in args:
+            assert os.path.isfile(args[args.index("--frame_features") + 1])  # restored into the cache
+            extra["frame_matches"] = [{"frame_id": "frame_0012", "score": 0.271, "rank": 1},
+                                      {"frame_id": "frame_0040", "score": 0.248, "rank": 2}]
         with open(os.path.join(out, "result.json"), "w", encoding="utf-8") as fh:
-            json.dump({**RESULT, "query": term}, fh)
+            json.dump({**RESULT, "query": term, **extra}, fh)
         # inputs were restored into the cache before the script ran
         assert os.path.isfile(os.path.join(cwd, "data", "fused_semantic_pointcloud.npz"))
         return "ok"
@@ -266,6 +278,98 @@ def test_slow_search_reports_running_and_still_stores_its_result(store, monkeypa
     for fut in list(vggt_slam._search_inflight.values()):
         fut.result(timeout=5)
     assert f"{PREFIX}/output/level_crossing/result.json" in store.container.store
+
+
+def _as_older_pipeline(store):
+    """Rewrite the stored manifest as a previous pipeline version wrote it: other fingerprints and
+    no ``frame_features`` stage (which did not exist yet), its query fingerprinted on the four
+    core stages only."""
+    name = f"{PREFIX}/vggt_slam.json"
+    manifest = json.loads(store.container.store[name])
+    manifest["stages"].pop("frame_features", None)
+    old = {n: f"old-{n}" for n in manifest["stages"]}
+    query = vggt_slam.plan(vggt_slam._manifest_options(manifest), ["railway track"])[-1]
+    legacy_deps = [d for d in query["deps"] if d != "frame_features"]
+    old["query:railway_track"] = vggt_slam._fingerprint(query["name"], query["params"], legacy_deps, old)
+    for n, st in manifest["stages"].items():
+        st["fingerprint"] = old[n]
+    store.container.store[name] = json.dumps(manifest).encode()
+    return manifest
+
+
+def test_older_reconstruction_is_still_searchable(store):
+    # A pipeline change that adds an output (e.g. cameras.json) changes the planned fingerprints;
+    # the stored point clouds, CLIP features and fused cloud a search reads are still valid.
+    manifest = _as_older_pipeline(store)
+    assert vggt_slam.search_ready(manifest) is None
+    out = vggt_slam.search("5", 2, ["railway track", "factory"], config=store.config)
+    assert out["railway track"]["state"] == "completed" and out["railway track"]["cached"] is True
+    assert out["factory"]["state"] == "completed" and out["factory"]["cached"] is False
+    assert [a[a.index("--query") + 1] for a in store.runs] == ["factory"]
+
+
+FRAME_TAGS = {"model": "ViT-L/14", "frames": [
+    {"frame": "frame_0003", "tags": [{"tag": "road", "score": 0.25, "prob": 0.4}]},
+    {"frame": "frame_0012", "tags": [{"tag": "rooftop", "score": 0.26, "prob": 0.3},
+                                     {"tag": "parking garage", "score": 0.25, "prob": 0.2}]},
+]}
+
+
+def _with_frame_features(store):
+    name = f"{PREFIX}/vggt_slam.json"
+    manifest = json.loads(store.container.store[name])
+    manifest["stages"]["frame_features"]["files"] = [vggt_slam.FRAME_EMBEDDINGS, vggt_slam.FRAME_TAGS]
+    store.container.store[name] = json.dumps(manifest).encode()
+    store.container.store[f"{PREFIX}/{vggt_slam.FRAME_EMBEDDINGS}"] = b"npz"
+    store.container.store[f"{PREFIX}/{vggt_slam.FRAME_TAGS}"] = json.dumps(FRAME_TAGS).encode()
+
+
+def test_without_frame_features_the_search_is_unchanged(store):
+    out = vggt_slam.search("5", 2, ["pedestrian overpass"], config=store.config)["pedestrian overpass"]
+    assert "--frame_features" not in store.runs[0]
+    assert out["frame_matches"] == [] and "tag_matches" not in out
+
+
+def test_frame_features_add_whole_frame_and_tag_matches(store):
+    _with_frame_features(store)
+    out = vggt_slam.search("5", 2, ["triangular parking garage"], config=store.config)["triangular parking garage"]
+    assert "--frame_features" in store.runs[0]
+    assert out["frame_matches"][0] == {"frame": "frame_0012", "t": 8.8, "score": 0.271, "rank": 1}
+    # the term is matched literally: its words contain the tag "parking garage" (frame 12 only)
+    assert out["tag_matches"] == [{"frame": "frame_0012", "tag": "parking garage", "rank": 2, "score": 0.25,
+                                   "prob": 0.2, "t": 8.8}]
+    text = vggt_slam.format_search_answer("triangular parking garage", out)
+    assert "frame tags show “parking garage” in keyframe 12 (≈8.8 s)" in text
+
+
+def test_tag_matches_come_back_even_when_the_3d_search_cannot_run(store, monkeypatch):
+    _with_frame_features(store)
+    monkeypatch.setattr(vggt_slam, "unavailable_reason", lambda: "open3d is not installed")
+    out = vggt_slam.search("5", 2, ["parking garages"], config=store.config)["parking garages"]
+    assert out["state"] == "unavailable" and [m["frame"] for m in out["tag_matches"]] == ["frame_0012"]
+    assert vggt_slam.format_search_answer("parking garages", out) == (
+        "In this video's keyframes, the frame tags show “parking garage” in keyframe 12 (≈8.8 s).")
+
+
+def test_frame_features_make_earlier_results_rerun_once_to_add_frame_matches(store):
+    manifest = _as_older_pipeline(store)  # railway track was stored before frame_features existed
+    assert vggt_slam.search("5", 2, ["railway track"], config=store.config)["railway track"]["cached"] is True
+    assert store.runs == []
+    # a PUT then builds frame_features: the next search for the term runs once with them
+    manifest["stages"]["frame_features"] = {"status": "completed", "fingerprint": "ff",
+                                            "files": [vggt_slam.FRAME_EMBEDDINGS, vggt_slam.FRAME_TAGS]}
+    store.container.store[f"{PREFIX}/vggt_slam.json"] = json.dumps(manifest).encode()
+    store.container.store[f"{PREFIX}/{vggt_slam.FRAME_EMBEDDINGS}"] = b"npz"
+    store.container.store[f"{PREFIX}/{vggt_slam.FRAME_TAGS}"] = json.dumps(FRAME_TAGS).encode()
+    out = vggt_slam.search("5", 2, ["railway track"], config=store.config)["railway track"]
+    assert out["cached"] is False and "--frame_features" in store.runs[0] and out["frame_matches"]
+    assert vggt_slam.search("5", 2, ["railway track"], config=store.config)["railway track"]["cached"] is True
+
+
+def test_search_needs_the_core_stages_completed(store):
+    manifest = json.loads(store.container.store[f"{PREFIX}/vggt_slam.json"])
+    manifest["stages"]["fuse"]["status"] = "running"
+    assert vggt_slam.search_ready(manifest) == "the 3D reconstruction is not finished (stage fuse)"
 
 
 def test_no_reconstruction_is_unavailable(store):
