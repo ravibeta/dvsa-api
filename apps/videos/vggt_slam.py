@@ -12,7 +12,8 @@ every artefact next to the video's frames, in semantic-vggt-slam's own layout::
     {account_id}/images/{video_pk}/vggt/data/navigation/{floor_plane,occupancy_grid}.npz, exports/...
     {account_id}/images/{video_pk}/vggt/output/{orthomosaic_approx,orthomosaic_approx_trajectory,occupancy_grid}.png,
     {account_id}/images/{video_pk}/vggt/output/scene_aligned.ply
-    {account_id}/images/{video_pk}/vggt/output/corners/{1-bottom-left,...,4-bottom-right}.jpg, corners.json
+    {account_id}/images/{video_pk}/corners/{1-bottom-left,...,4-bottom-right}.jpg  (shared with PUT /corners;
+        reused when present, never copied under vggt/)
     {account_id}/images/{video_pk}/vggt/output/<search_term>/heatmaps/*.png, result.json, highlight.ply
 
 Stages (in order): ``keyframes`` -> ``corners`` (the four survey-area corner frames, as ``PUT
@@ -60,8 +61,6 @@ CLIP_MODEL = "ViT-L/14"
 FRAME_FEATURES_DIR = "data/frame_features"
 FRAME_EMBEDDINGS = f"{FRAME_FEATURES_DIR}/frame_embeddings.npz"
 FRAME_TAGS = f"{FRAME_FEATURES_DIR}/frame_tags.json"
-CORNERS_DIR = "output/corners"
-CORNERS_JSON = f"{CORNERS_DIR}/corners.json"
 # Extras: a failure is recorded on the stage, and the rest of the job carries on without it.
 OPTIONAL_STAGES = ("corners",)
 _STATE_TTL = 24 * 3600
@@ -162,7 +161,7 @@ def plan(opts: Dict[str, Any], queries: List[str]) -> List[Dict[str, Any]]:
         ("keyframes", {"fps": opts["fps"], "max_frames": opts["max_frames"]}, [],
          ["data/keyframes"]),
         # Survey-area corner frames (the /corners routine) from the source video; needs no GPU.
-        ("corners", {"fps": 2.0, "width": 640}, [], [CORNERS_DIR]),
+        ("corners", {"fps": 2.0, "width": 640}, [], []),
         ("reconstruct", {"engine": opts["engine"], "checkpoint": opts["checkpoint"], "conf_percentile": 35.0,
                          "precision": opts["precision"], "cameras": True},
          ["keyframes"], ["data/pointclouds"]),
@@ -316,9 +315,33 @@ def result_urls(config: AzureEnvironmentConfig, account_id, video_pk, manifest: 
         if st.get("status") != COMPLETED:
             continue
         for f in st.get("files") or []:
-            if f in wanted or f.startswith(f"{CORNERS_DIR}/") or (name.startswith("query:") and f.rsplit("/", 1)[-1] in ("result.json", "highlight.ply")):
+            if f in wanted or (name.startswith("query:") and f.rsplit("/", 1)[-1] in ("result.json", "highlight.ply")):
                 names.add(f)
     return {n: azure_blob.read_sas_for_blob(config, f"{prefix}/{n}", ttl_hours=_sas_hours()) for n in sorted(names)}
+
+
+# ---------------------------------------------------------------------------- corner frames
+def corners_prefix(account_id, video_pk) -> str:
+    """Folder of the four survey-area corner frames, shared with ``PUT /corners``."""
+    return f"{account_id}/images/{video_pk}/corners"
+
+
+def corners_blob_names(account_id, video_pk) -> Dict[str, str]:
+    """Moniker (``bottom-left``, ``top-left``, ``top-right``, ``bottom-right``) -> blob name."""
+    from core.azure.survey_corners import CORNER_LABELS  # noqa: PLC0415
+
+    return {label.split("-", 1)[1]: f"{corners_prefix(account_id, video_pk)}/{label}.jpg"
+            for label in CORNER_LABELS}
+
+
+def corner_urls(config, account_id, video_pk) -> List[Dict[str, str]]:
+    """Read links for the stored corner frames, ordered bottom-left, top-left, top-right, bottom-right."""
+    from core.azure import blob as azure_blob  # noqa: PLC0415
+
+    container = _container_client(config)
+    return [{"label": moniker, "url": azure_blob.read_sas_for_blob(config, name, ttl_hours=_sas_hours())}
+            for moniker, name in corners_blob_names(account_id, video_pk).items()
+            if container.get_blob_client(name).exists()]
 
 
 # ---------------------------------------------------------------------------- orthomosaic choice
@@ -436,21 +459,23 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
                                                        max_frames=spec["params"]["max_frames"])}
 
     def _corners(spec):
+        # The corner frames never change for a video: reuse the ones PUT /corners stored, else
+        # extract them once into that same folder. Nothing is written under vggt/.
+        from azure.storage.blob import ContentSettings  # noqa: PLC0415
+
         from core.azure.survey_corners import extract_corner_frames  # noqa: PLC0415
 
-        out = p(*CORNERS_DIR.split("/"))
-        shutil.rmtree(out, ignore_errors=True)
-        os.makedirs(out)
+        container = _container_client(ctx["config"])
+        names = corners_blob_names(ctx["account_id"], ctx["video_pk"])
+        if all(container.get_blob_client(n).exists() for n in names.values()):
+            return {"summary": {"corners": len(names), "reused": True}}
         frames = extract_corner_frames(ctx["fetch_video"](), fps=spec["params"]["fps"],
                                        width=spec["params"]["width"])
-        corners = []
-        for label, jpg, meta in frames:
-            with open(os.path.join(out, f"{label}.jpg"), "wb") as fh:
-                fh.write(jpg)
-            corners.append({"label": label, "file": f"{CORNERS_DIR}/{label}.jpg", **meta})
-        with open(p(*CORNERS_JSON.split("/")), "w", encoding="utf-8") as fh:
-            json.dump({"corners": corners}, fh, indent=1, default=str)
-        return {"summary": {"corners": len(corners)}}
+        folder = corners_prefix(ctx["account_id"], ctx["video_pk"])
+        for label, jpg, _meta in frames:
+            container.get_blob_client(f"{folder}/{label}.jpg").upload_blob(
+                jpg, overwrite=True, content_settings=ContentSettings(content_type="image/jpeg"))
+        return {"summary": {"corners": len(frames)}}
 
     def _reconstruct(spec):
         shutil.rmtree(p("data", "pointclouds"), ignore_errors=True)
@@ -605,7 +630,8 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
                     video_holder["path"] = path
                 return video_holder["path"]
 
-            ctx = {"work_dir": work_dir, "checkouts": checkouts, "fetch_video": fetch_video}
+            ctx = {"work_dir": work_dir, "checkouts": checkouts, "fetch_video": fetch_video,
+                   "config": config, "account_id": account_id, "video_pk": video_pk}
             runners = _stage_runners(ctx)
             by_name = {s["name"]: s for s in stages}
 
@@ -637,7 +663,7 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
                         old = previous.pop(current, None)
                         manifest["stages"][current] = (
                             {**old, "rerun_error": str(exc)[:1000], "rerun_failed_at": _now()}
-                            if old and old.get("status") == COMPLETED and old.get("files")
+                            if old and old.get("status") == COMPLETED
                             else {**manifest["stages"][current], "status": FAILED, "error": str(exc)[:1000]})
                         _save_manifest(config, prefix, work_dir, manifest)
                         continue
@@ -715,6 +741,10 @@ def status(account_id, video_pk, config: Optional[AzureEnvironmentConfig] = None
     if odm_url and "urls" in state:
         state["urls"][ODM_ORTHO] = odm_url
     state["orthomosaic"] = choose_orthomosaic(manifest, urls, odm_url)
+    try:
+        state["corners"] = corner_urls(config, account_id, video_pk)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("corner frame lookup failed: %s", exc)
     return state
 
 

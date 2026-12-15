@@ -247,7 +247,7 @@ class TestPlan:
         assert [s["name"] for s in stages] == ["keyframes", "corners", "reconstruct", "occupancy", "clip_features",
                                                "frame_features", "fuse", "navigation", "query:railway_track"]
         corners = stages[1]
-        assert corners["deps"] == [] and corners["outputs"] == ["output/corners"]
+        assert corners["deps"] == [] and corners["outputs"] == []  # stored in the shared corners/ folder
         assert corners["params"] == {"fps": 2.0, "width": 640}
         ff = stages[5]
         assert ff["deps"] == ["keyframes"] and ff["outputs"] == ["data/frame_features"]
@@ -449,22 +449,33 @@ class TestRunJob:
         q = args["query_and_visualize.py"]
         assert q[q.index("--frame_features") + 1].endswith(os.path.join("frame_features", "frame_embeddings.npz"))
 
-    def test_corners_stage_stores_the_four_frames_and_their_details(self, job):
+    CORNER_BLOBS = [f"5/images/17/corners/{l}.jpg"
+                    for l in ("1-bottom-left", "2-top-left", "3-top-right", "4-bottom-right")]
+
+    def test_corners_go_to_the_shared_corners_folder_only(self, job):
         out = job.run()
         assert out["state"] == "completed", out
-        m = job.manifest()
-        st = m["stages"]["corners"]
-        assert st["status"] == "completed" and st["summary"] == {"corners": 4}
-        labels = ["1-bottom-left", "2-top-left", "3-top-right", "4-bottom-right"]
-        assert sorted(st["files"]) == sorted([f"output/corners/{l}.jpg" for l in labels] + ["output/corners/corners.json"])
-        assert job.container.store["5/images/17/vggt/output/corners/2-top-left.jpg"] == b"jpg"
-        info = json.loads(job.container.store["5/images/17/vggt/output/corners/corners.json"])
-        assert [c["label"] for c in info["corners"]] == labels
-        assert info["corners"][3] == {"label": "4-bottom-right", "file": "output/corners/4-bottom-right.jpg",
-                                      "frame_index": 3, "time_s": 3.0}
-        # offered as downloads with the other outputs
-        for name in st["files"]:
-            assert name in out["urls"]
+        st = job.manifest()["stages"]["corners"]
+        assert st["status"] == "completed" and st["summary"] == {"corners": 4} and st["files"] == []
+        assert all(job.container.store[b] == b"jpg" for b in self.CORNER_BLOBS)
+        # no copies under vggt/, and not offered among the job's downloads
+        assert not any("/vggt/" in k and "corner" in k for k in job.container.store)
+        assert not any("corner" in u for u in out["urls"])
+
+    def test_stored_corners_are_reused_not_recomputed(self, job):
+        for b in self.CORNER_BLOBS:               # as PUT /corners left them
+            job.container.store[b] = b"from-corners-endpoint"
+        job.run()
+        assert "corners" not in job.ran()          # the routine never ran
+        st = job.manifest()["stages"]["corners"]
+        assert st["status"] == "completed" and st["summary"] == {"corners": 4, "reused": True}
+        assert all(job.container.store[b] == b"from-corners-endpoint" for b in self.CORNER_BLOBS)
+
+    def test_status_links_the_corner_frames_by_moniker(self, job):
+        job.run()
+        got = vggt_slam.status("5", 17)
+        assert [c["label"] for c in got["corners"]] == ["bottom-left", "top-left", "top-right", "bottom-right"]
+        assert got["corners"][1]["url"] == "https://sa/5/images/17/corners/2-top-left.jpg?sig=x"
 
     def test_a_corners_failure_does_not_stop_the_reconstruction(self, job):
         job.fail_on.add("corners")
@@ -473,8 +484,7 @@ class TestRunJob:
         assert job.ran() == self.ALL + ["query_and_visualize.py"]
         st = job.manifest()["stages"]["corners"]
         assert st["status"] == "failed" and "cannot open video" in st["error"]
-        assert not any(k.startswith("5/images/17/vggt/output/corners/") for k in job.container.store)
-        assert not any(u.startswith("output/corners/") for u in out["urls"])
+        assert not any("corner" in k for k in job.container.store)
         # the next run tries only the corners again
         job.fail_on.clear()
         job.run(queries=["car"])
@@ -487,9 +497,9 @@ class TestRunJob:
         m = job.manifest()
         del m["stages"]["corners"]  # stored before the stage existed
         job.container.store["5/images/17/vggt/vggt_slam.json"] = json.dumps(m).encode()
-        out = job.run(queries=["car"])
-        assert job.ran() == ["corners"]  # no keyframes, reconstruction or search re-run
-        assert "output/corners/1-bottom-left.jpg" in out["urls"]
+        job.run(queries=["car"])
+        assert job.ran() == []  # corners already stored: reused, no keyframes, reconstruction or search re-run
+        assert job.manifest()["stages"]["corners"]["status"] == "completed"
 
     def test_existing_reconstruction_gets_frame_features_without_rebuilding(self, job):
         job.run(queries=["car"])
@@ -549,7 +559,8 @@ class TestRunJob:
         job.run()
         job.ran()
         job.run(force=True)
-        assert job.ran() == self.ALL
+        # everything is rebuilt except the corner frames, which never change and are reused
+        assert job.ran() == [n for n in self.ALL if n != "corners"]
 
     def test_persistent_work_dir_reuses_video(self, job):
         wd = job.work_root

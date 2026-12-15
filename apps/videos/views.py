@@ -878,7 +878,7 @@ class VggtSlamAPIView(APIView):
 
     A direct tool endpoint like :class:`VehicleTrackingAPIView`. Runs the pipeline of
     VGGT-SLAM-2-semantic.docx (see :mod:`apps.videos.vggt_slam`): keyframes -> survey-area corner
-    frames (as :class:`CornersAPIView`, stored under ``output/corners/``) -> one-pass VGGT
+    frames (as :class:`CornersAPIView`, in its ``corners/`` folder, reused when present) -> one-pass VGGT
     reconstruction -> approximate orthomosaic + occupancy grid -> dense CLIP features -> voxel
     fusion -> floor plane / navigation grid / map exports -> optional text queries. It takes
     minutes on a GPU, so it runs as a background job with per-stage checkpoints under::
