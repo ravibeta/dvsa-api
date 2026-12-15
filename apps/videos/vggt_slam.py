@@ -321,6 +321,74 @@ def result_urls(config: AzureEnvironmentConfig, account_id, video_pk, manifest: 
     return {n: azure_blob.read_sas_for_blob(config, f"{prefix}/{n}", ttl_hours=_sas_hours()) for n in sorted(names)}
 
 
+# ---------------------------------------------------------------------------- orthomosaic choice
+ORTHO_APPROX = "output/orthomosaic_approx.png"
+ODM_ORTHO = "orthomosaic.jpg"
+# A flight path that crosses itself this often gives a fragmented top-down view from the 3D map.
+ORTHO_MAX_CROSSINGS = 4
+
+
+def path_crossings(points: List[List[float]]) -> int:
+    """How many times a polyline crosses itself (proper crossings of non-adjacent segments)."""
+    pts = [(float(p[0]), float(p[1])) for p in points or [] if p is not None and len(p) >= 2]
+    segs = list(zip(pts, pts[1:]))
+
+    def orient(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    n = 0
+    for i, (p1, p2) in enumerate(segs):
+        for q1, q2 in segs[i + 2:]:
+            if orient(q1, q2, p1) * orient(q1, q2, p2) < 0 and orient(p1, p2, q1) * orient(p1, p2, q2) < 0:
+                n += 1
+    return n
+
+
+def orthomosaic_quality(manifest: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Whether the 3D map's top-down view is coherent, judged by its stored flight path, or ``None``."""
+    occ = (manifest.get("stages") or {}).get("occupancy") or {}
+    if occ.get("status") != COMPLETED:
+        return None
+    pixels = ((occ.get("summary") or {}).get("trajectory") or {}).get("pixels_xy")
+    if not pixels or len(pixels) < 4:
+        return None
+    crossings = path_crossings(pixels)
+    coherent = crossings < ORTHO_MAX_CROSSINGS
+    reason = None if coherent else (f"The flight path crosses itself {crossings} times, so the top-down view "
+                                    "from the 3D map is fragmented.")
+    return {"crossings": crossings, "coherent": coherent, "reason": reason}
+
+
+def choose_orthomosaic(manifest: Dict[str, Any], urls: Dict[str, str],
+                       odm_url: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The one orthomosaic to show: the 3D map's when coherent, else the stitched one when stored.
+
+    ``urls`` are the job's minted result URLs; ``odm_url`` is the stitched ``orthomosaic.jpg``
+    (``/orthomosaic``) when it exists. A poor 3D view is still returned when nothing can replace it.
+    """
+    quality = orthomosaic_quality(manifest)
+    vggt_url = urls.get(ORTHO_APPROX)
+    poor = bool(quality) and not quality["coherent"]
+    if vggt_url and not poor:
+        return {"source": "vggt", "file": ORTHO_APPROX, "url": vggt_url, "quality": quality}
+    if odm_url:
+        return {"source": "odm", "file": ODM_ORTHO, "url": odm_url, "quality": quality,
+                "replaced": bool(vggt_url)}
+    if vggt_url:
+        return {"source": "vggt", "file": ORTHO_APPROX, "url": vggt_url, "quality": quality}
+    return None
+
+
+def _odm_url(config, account_id, video_pk) -> Optional[str]:
+    try:
+        from apps.videos import orthomosaic_jobs  # noqa: PLC0415
+
+        return orthomosaic_jobs.result_url(config, account_id, video_pk)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("stitched orthomosaic lookup failed: %s", exc)
+        return None
+
+
 # ---------------------------------------------------------------------------- running
 def _semaphore() -> threading.BoundedSemaphore:
     global _slots
@@ -642,6 +710,11 @@ def status(account_id, video_pk, config: Optional[AzureEnvironmentConfig] = None
         state["urls"] = result_urls(config, account_id, video_pk, manifest)
     except Exception as exc:  # noqa: BLE001
         logger.info("vggt url minting failed: %s", exc)
+    urls = state.get("urls") or {}
+    odm_url = _odm_url(config, account_id, video_pk)
+    if odm_url and "urls" in state:
+        state["urls"][ODM_ORTHO] = odm_url
+    state["orthomosaic"] = choose_orthomosaic(manifest, urls, odm_url)
     return state
 
 
@@ -1085,13 +1158,15 @@ def overview(account_id, video_pk, config: Optional[AzureEnvironmentConfig] = No
     parts.append("Ask about a specific object or place, for example “where is the footbridge?”, "
                  "to find where it appears in the flight.")
 
-    image_url = None
-    if "output/orthomosaic_approx.png" in (occ_stage.get("files") or []):
+    urls = {}
+    if ORTHO_APPROX in (occ_stage.get("files") or []):
         try:
             from core.azure import blob as azure_blob  # noqa: PLC0415
 
-            image_url = azure_blob.read_sas_for_blob(config, f"{prefix}/output/orthomosaic_approx.png",
-                                                     ttl_hours=_sas_hours())
+            urls[ORTHO_APPROX] = azure_blob.read_sas_for_blob(config, f"{prefix}/{ORTHO_APPROX}",
+                                                              ttl_hours=_sas_hours())
         except Exception as exc:  # noqa: BLE001
             logger.info("vggt orthomosaic url failed: %s", exc)
-    return {"text": " ".join(parts), "image_url": image_url}
+    # The 3D map's view when coherent; the stitched orthomosaic when the flight path criss-crosses.
+    chosen = choose_orthomosaic(manifest, urls, _odm_url(config, account_id, video_pk))
+    return {"text": " ".join(parts), "image_url": chosen["url"] if chosen else None}

@@ -465,6 +465,18 @@ def test_overview_is_built_from_storage_only(store):
     assert _no_internal_names(text)
 
 
+def test_overview_shows_the_stitched_orthomosaic_when_the_flight_criss_crosses(store, monkeypatch):
+    _with_occupancy(store)
+    key = f"{PREFIX}/vggt_slam.json"
+    manifest = json.loads(store.container.store[key])
+    manifest["stages"]["occupancy"]["summary"]["trajectory"] = {"pixels_xy": [
+        [0, 0], [100, 0], [100, 10], [0, 10], [0, 20], [100, 20],
+        [50, 30], [50, -10], [60, -10], [60, 30], [70, 30], [70, -10]]}
+    store.container.store[key] = json.dumps(manifest).encode()
+    monkeypatch.setattr(vggt_slam, "_odm_url", lambda cfg, a, v: "https://sa/orthomosaic.jpg?sig=y")
+    assert vggt_slam.overview("5", 2, config=store.config)["image_url"] == "https://sa/orthomosaic.jpg?sig=y"
+
+
 def test_overview_needs_a_reconstruction(store):
     del store.container.store[f"{PREFIX}/vggt_slam.json"]
     assert vggt_slam.overview("5", 2, config=store.config) is None

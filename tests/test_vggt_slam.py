@@ -709,6 +709,64 @@ def test_one_unreadable_file_does_not_stop_the_other_downloads(tmp_path, monkeyp
     assert got == ["frame_0036.npz", "frame_0038.npz"]  # the neighbours are cached for the next try
 
 
+# ------------------------------------------------------------------- orthomosaic choice
+STRAIGHT = [[0, 0], [10, 0], [20, 0], [30, 0], [40, 0]]
+# a lawnmower pass flown back over itself crosswise: each return leg crosses every outbound leg
+CRISS_CROSS = [[0, 0], [100, 0], [100, 10], [0, 10], [0, 20], [100, 20],
+               [50, 30], [50, -10], [60, -10], [60, 30], [70, 30], [70, -10]]
+
+
+def _occ_manifest(pixels, files=("output/orthomosaic_approx.png",)):
+    return {"stages": {"occupancy": {"status": "completed", "files": list(files),
+                                     "summary": {"trajectory": {"pixels_xy": pixels}}}}}
+
+
+class TestOrthomosaicChoice:
+    VGGT = {"output/orthomosaic_approx.png": "https://sa/approx.png?sig=x"}
+    ODM = "https://sa/orthomosaic.jpg?sig=x"
+
+    def test_path_crossings(self):
+        assert vggt_slam.path_crossings(STRAIGHT) == 0
+        assert vggt_slam.path_crossings([[0, 0], [10, 10], [10, 0], [0, 10]]) == 1   # one X
+        assert vggt_slam.path_crossings(CRISS_CROSS) >= vggt_slam.ORTHO_MAX_CROSSINGS
+        assert vggt_slam.path_crossings([]) == 0
+
+    def test_quality_needs_a_stored_flight_path(self):
+        assert vggt_slam.orthomosaic_quality({}) is None
+        assert vggt_slam.orthomosaic_quality(_occ_manifest(None)) is None
+        good = vggt_slam.orthomosaic_quality(_occ_manifest(STRAIGHT))
+        assert good == {"crossings": 0, "coherent": True, "reason": None}
+        poor = vggt_slam.orthomosaic_quality(_occ_manifest(CRISS_CROSS))
+        assert poor["coherent"] is False and f"crosses itself {poor['crossings']} times" in poor["reason"]
+
+    def test_coherent_3d_view_wins_even_when_a_stitched_one_exists(self):
+        got = vggt_slam.choose_orthomosaic(_occ_manifest(STRAIGHT), self.VGGT, self.ODM)
+        assert got["source"] == "vggt" and got["url"] == self.VGGT["output/orthomosaic_approx.png"]
+
+    def test_criss_crossed_path_switches_to_the_stitched_orthomosaic(self):
+        got = vggt_slam.choose_orthomosaic(_occ_manifest(CRISS_CROSS), self.VGGT, self.ODM)
+        assert got["source"] == "odm" and got["file"] == "orthomosaic.jpg" and got["url"] == self.ODM
+        assert got["replaced"] is True and got["quality"]["coherent"] is False
+
+    def test_poor_3d_view_is_kept_when_nothing_can_replace_it(self):
+        got = vggt_slam.choose_orthomosaic(_occ_manifest(CRISS_CROSS), self.VGGT, None)
+        assert got["source"] == "vggt" and got["quality"]["coherent"] is False
+
+    def test_stitched_only_and_nothing(self):
+        assert vggt_slam.choose_orthomosaic({}, {}, self.ODM)["source"] == "odm"
+        assert vggt_slam.choose_orthomosaic({}, {}, None) is None
+
+    def test_status_lists_the_stitched_file_and_the_choice(self, monkeypatch):
+        manifest = {**_occ_manifest(CRISS_CROSS), "state": "completed"}
+        monkeypatch.setattr(vggt_slam, "load_manifest", lambda cfg, a, v: manifest)
+        monkeypatch.setattr(vggt_slam, "result_urls", lambda cfg, a, v, m: dict(self.VGGT))
+        monkeypatch.setattr(vggt_slam, "_odm_url", lambda cfg, a, v: self.ODM)
+        got = vggt_slam.status("5", 17, config=mock.Mock())
+        assert got["urls"]["orthomosaic.jpg"] == self.ODM
+        assert got["urls"]["output/orthomosaic_approx.png"]           # still downloadable
+        assert got["orthomosaic"]["source"] == "odm"
+
+
 # ------------------------------------------------------------------- frame features + tags
 class TestAerialTags:
     def test_term_is_matched_literally_with_simple_plurals(self):
