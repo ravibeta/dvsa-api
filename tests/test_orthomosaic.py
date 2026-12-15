@@ -232,6 +232,19 @@ def storage():
         yield SimpleNamespace(download=download, put=put, cfg=cfg)
 
 
+def test_run_job_downloads_through_a_re_signed_link(storage):
+    # The SAS stored at upload time expires; the job must not download it as-is.
+    fresh = "https://sa/input/7/v.mp4?sig=fresh"
+    with patch("core.azure.orthomosaic.resolve_engine", return_value={"backend": "docker"}), \
+            patch("apps.videos.vehicles.fresh_source_url", return_value=fresh) as resign, \
+            patch("core.azure.orthomosaic.build_orthomosaic",
+                  return_value=(b"\xff\xd8jpeg", {"output": {"width": 60, "height": 40}})):
+        state = jobs.run_job("7", 42, SAS)
+    assert state["state"] == jobs.COMPLETED
+    assert resign.call_args.args[1] == SAS
+    storage.download.assert_called_once_with(fresh)
+
+
 def test_run_job_uploads_to_the_frame_folder_and_records_completed(storage, tmp_path):
     engine = {"backend": "docker"}
     with patch("core.azure.orthomosaic.resolve_engine", return_value=engine), \

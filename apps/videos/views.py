@@ -543,8 +543,11 @@ class CornersAPIView(APIView):
             from core.azure import blob as azure_blob
             from core.azure.survey_corners import extract_corner_frames
 
+            from apps.videos.vehicles import fresh_source_url
+
             cfg = AzureEnvironmentConfig.from_settings()
-            video_path = azure_blob.download_blob_to_temp(source_url)
+            # The SAS stored at upload time expires; re-sign it (as /vggt-slam does).
+            video_path = azure_blob.download_blob_to_temp(fresh_source_url(cfg, source_url))
             try:
                 frames = extract_corner_frames(video_path)
             finally:
