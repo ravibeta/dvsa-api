@@ -12,9 +12,11 @@ every artefact next to the video's frames, in semantic-vggt-slam's own layout::
     {account_id}/images/{video_pk}/vggt/data/navigation/{floor_plane,occupancy_grid}.npz, exports/...
     {account_id}/images/{video_pk}/vggt/output/{orthomosaic_approx,orthomosaic_approx_trajectory,occupancy_grid}.png,
     {account_id}/images/{video_pk}/vggt/output/scene_aligned.ply
+    {account_id}/images/{video_pk}/vggt/output/corners/{1-bottom-left,...,4-bottom-right}.jpg, corners.json
     {account_id}/images/{video_pk}/vggt/output/<search_term>/heatmaps/*.png, result.json, highlight.ply
 
-Stages (in order): ``keyframes`` -> ``reconstruct`` (engine) -> ``occupancy`` -> ``clip_features``
+Stages (in order): ``keyframes`` -> ``corners`` (the four survey-area corner frames, as ``PUT
+/corners`` finds them; an optional extra whose failure does not stop the job) -> ``reconstruct`` (engine) -> ``occupancy`` -> ``clip_features``
 -> ``frame_features`` (one whole-frame CLIP vector + fixed aerial tags per keyframe) -> ``fuse`` ->
 ``navigation`` -> ``query:<term>`` per search term. Each stage has a fingerprint of
 its parameters and of the stages it depends on. The manifest is uploaded after every stage, so a
@@ -58,6 +60,10 @@ CLIP_MODEL = "ViT-L/14"
 FRAME_FEATURES_DIR = "data/frame_features"
 FRAME_EMBEDDINGS = f"{FRAME_FEATURES_DIR}/frame_embeddings.npz"
 FRAME_TAGS = f"{FRAME_FEATURES_DIR}/frame_tags.json"
+CORNERS_DIR = "output/corners"
+CORNERS_JSON = f"{CORNERS_DIR}/corners.json"
+# Extras: a failure is recorded on the stage, and the rest of the job carries on without it.
+OPTIONAL_STAGES = ("corners",)
 _STATE_TTL = 24 * 3600
 _LOG_TAIL = 15
 
@@ -155,6 +161,8 @@ def plan(opts: Dict[str, Any], queries: List[str]) -> List[Dict[str, Any]]:
     specs = [
         ("keyframes", {"fps": opts["fps"], "max_frames": opts["max_frames"]}, [],
          ["data/keyframes"]),
+        # Survey-area corner frames (the /corners routine) from the source video; needs no GPU.
+        ("corners", {"fps": 2.0, "width": 640}, [], [CORNERS_DIR]),
         ("reconstruct", {"engine": opts["engine"], "checkpoint": opts["checkpoint"], "conf_percentile": 35.0,
                          "precision": opts["precision"], "cameras": True},
          ["keyframes"], ["data/pointclouds"]),
@@ -308,7 +316,7 @@ def result_urls(config: AzureEnvironmentConfig, account_id, video_pk, manifest: 
         if st.get("status") != COMPLETED:
             continue
         for f in st.get("files") or []:
-            if f in wanted or (name.startswith("query:") and f.rsplit("/", 1)[-1] in ("result.json", "highlight.ply")):
+            if f in wanted or f.startswith(f"{CORNERS_DIR}/") or (name.startswith("query:") and f.rsplit("/", 1)[-1] in ("result.json", "highlight.ply")):
                 names.add(f)
     return {n: azure_blob.read_sas_for_blob(config, f"{prefix}/{n}", ttl_hours=_sas_hours()) for n in sorted(names)}
 
@@ -359,6 +367,23 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
         return {"summary": keyframes.extract_keyframes(video, p("data", "keyframes"), fps=spec["params"]["fps"],
                                                        max_frames=spec["params"]["max_frames"])}
 
+    def _corners(spec):
+        from core.azure.survey_corners import extract_corner_frames  # noqa: PLC0415
+
+        out = p(*CORNERS_DIR.split("/"))
+        shutil.rmtree(out, ignore_errors=True)
+        os.makedirs(out)
+        frames = extract_corner_frames(ctx["fetch_video"](), fps=spec["params"]["fps"],
+                                       width=spec["params"]["width"])
+        corners = []
+        for label, jpg, meta in frames:
+            with open(os.path.join(out, f"{label}.jpg"), "wb") as fh:
+                fh.write(jpg)
+            corners.append({"label": label, "file": f"{CORNERS_DIR}/{label}.jpg", **meta})
+        with open(p(*CORNERS_JSON.split("/")), "w", encoding="utf-8") as fh:
+            json.dump({"corners": corners}, fh, indent=1, default=str)
+        return {"summary": {"corners": len(corners)}}
+
     def _reconstruct(spec):
         shutil.rmtree(p("data", "pointclouds"), ignore_errors=True)
         prm = spec["params"]
@@ -406,7 +431,7 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
         shutil.rmtree(p("output", query_slug(prm["query"])), ignore_errors=True)
         return script("query_and_visualize.py", query_args(w, prm["query"], p("output"), prm["voxel_size"]))
 
-    return {"keyframes": _keyframes, "reconstruct": _reconstruct, "occupancy": _occupancy,
+    return {"keyframes": _keyframes, "corners": _corners, "reconstruct": _reconstruct, "occupancy": _occupancy,
             "clip_features": _clip, "frame_features": _frame_features, "fuse": _fuse, "navigation": _navigation,
             "query": _query}
 
@@ -536,7 +561,20 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
                                                "params": spec["params"], "started_at": _now()}
                 _save_manifest(config, prefix, work_dir, manifest)
                 runner = runners["query" if current.startswith("query:") else current]
-                result = runner(spec) or {}
+                if current in OPTIONAL_STAGES:
+                    try:
+                        result = runner(spec) or {}
+                    except Exception as exc:  # noqa: BLE001 - an extra must not stop the job
+                        logger.warning("vggt-slam optional stage %s for video %s failed: %s", current, video_pk, exc)
+                        old = previous.pop(current, None)
+                        manifest["stages"][current] = (
+                            {**old, "rerun_error": str(exc)[:1000], "rerun_failed_at": _now()}
+                            if old and old.get("status") == COMPLETED and old.get("files")
+                            else {**manifest["stages"][current], "status": FAILED, "error": str(exc)[:1000]})
+                        _save_manifest(config, prefix, work_dir, manifest)
+                        continue
+                else:
+                    result = runner(spec) or {}
                 previous.pop(current, None)  # uploading replaces the stored outputs
                 files = _upload_paths(config, prefix, work_dir, spec["outputs"])
                 manifest["stages"][current].update(
