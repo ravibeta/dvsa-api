@@ -244,9 +244,12 @@ class TestPlan:
 
     def test_order_and_layout(self):
         stages = vggt_slam.plan(self.opts(), ["railway track"])
-        assert [s["name"] for s in stages] == ["keyframes", "reconstruct", "occupancy", "clip_features",
+        assert [s["name"] for s in stages] == ["keyframes", "corners", "reconstruct", "occupancy", "clip_features",
                                                "frame_features", "fuse", "navigation", "query:railway_track"]
-        ff = stages[4]
+        corners = stages[1]
+        assert corners["deps"] == [] and corners["outputs"] == ["output/corners"]
+        assert corners["params"] == {"fps": 2.0, "width": 640}
+        ff = stages[5]
         assert ff["deps"] == ["keyframes"] and ff["outputs"] == ["data/frame_features"]
         assert ff["params"] == {"model": "ViT-L/14", "tags": aerial_tags.VERSION, "letterbox": True}
         assert stages[-1]["deps"] == ["keyframes", "reconstruct", "clip_features", "fuse", "frame_features"]
@@ -353,6 +356,13 @@ def job(monkeypatch, tmp_path):
         write(os.path.dirname(os.path.dirname(out_dir)), STAGE_FILES["keyframes"])
         return {"frames": 1}
 
+    def fake_corners(video, fps=2.0, width=640):
+        calls.append(("corners", [video]))
+        if "corners" in fail_on:
+            raise RuntimeError("cannot open video")
+        return [(label, b"jpg", {"frame_index": i, "time_s": float(i)})
+                for i, label in enumerate(["1-bottom-left", "2-top-left", "3-top-right", "4-bottom-right"])]
+
     config = mock.Mock(input_container="input")
     monkeypatch.setattr(vggt_slam, "unavailable_reason", lambda: None)
     monkeypatch.setattr(vggt_slam, "_checkouts", lambda: {
@@ -362,6 +372,7 @@ def job(monkeypatch, tmp_path):
     monkeypatch.setattr(vggt_slam, "_container_client", lambda cfg: container)
     monkeypatch.setattr(vggt_slam, "run_script", fake_run_script)
     monkeypatch.setattr(keyframes, "extract_keyframes", fake_keyframes)
+    monkeypatch.setattr("core.azure.survey_corners.extract_corner_frames", fake_corners)
     monkeypatch.setattr(vggt_slam.AzureEnvironmentConfig, "from_settings", classmethod(lambda cls: config))
     monkeypatch.setattr("apps.videos.vehicles.fresh_source_url", lambda cfg, url: url)
 
@@ -398,7 +409,7 @@ def job(monkeypatch, tmp_path):
 
 @pytest.mark.django_db
 class TestRunJob:
-    ALL = ["keyframes", "reconstruct_onepass.py", "occupancy_from_pointclouds.py", "extract_dense_clip.py",
+    ALL = ["keyframes", "corners", "reconstruct_onepass.py", "occupancy_from_pointclouds.py", "extract_dense_clip.py",
            "frame_features.py", "lift_and_fuse.py", "navigation_pipeline.py"]
 
     def test_full_run_uploads_layout_and_manifest(self, job):
@@ -437,6 +448,48 @@ class TestRunJob:
         assert ff[ff.index("--output_dir") + 1].endswith(os.path.join("data", "frame_features"))
         q = args["query_and_visualize.py"]
         assert q[q.index("--frame_features") + 1].endswith(os.path.join("frame_features", "frame_embeddings.npz"))
+
+    def test_corners_stage_stores_the_four_frames_and_their_details(self, job):
+        out = job.run()
+        assert out["state"] == "completed", out
+        m = job.manifest()
+        st = m["stages"]["corners"]
+        assert st["status"] == "completed" and st["summary"] == {"corners": 4}
+        labels = ["1-bottom-left", "2-top-left", "3-top-right", "4-bottom-right"]
+        assert sorted(st["files"]) == sorted([f"output/corners/{l}.jpg" for l in labels] + ["output/corners/corners.json"])
+        assert job.container.store["5/images/17/vggt/output/corners/2-top-left.jpg"] == b"jpg"
+        info = json.loads(job.container.store["5/images/17/vggt/output/corners/corners.json"])
+        assert [c["label"] for c in info["corners"]] == labels
+        assert info["corners"][3] == {"label": "4-bottom-right", "file": "output/corners/4-bottom-right.jpg",
+                                      "frame_index": 3, "time_s": 3.0}
+        # offered as downloads with the other outputs
+        for name in st["files"]:
+            assert name in out["urls"]
+
+    def test_a_corners_failure_does_not_stop_the_reconstruction(self, job):
+        job.fail_on.add("corners")
+        out = job.run(queries=["car"])
+        assert out["state"] == "completed", out
+        assert job.ran() == self.ALL + ["query_and_visualize.py"]
+        st = job.manifest()["stages"]["corners"]
+        assert st["status"] == "failed" and "cannot open video" in st["error"]
+        assert not any(k.startswith("5/images/17/vggt/output/corners/") for k in job.container.store)
+        assert not any(u.startswith("output/corners/") for u in out["urls"])
+        # the next run tries only the corners again
+        job.fail_on.clear()
+        job.run(queries=["car"])
+        assert job.ran() == ["corners"]
+        assert job.manifest()["stages"]["corners"]["status"] == "completed"
+
+    def test_existing_reconstruction_gets_corners_without_rebuilding(self, job):
+        job.run(queries=["car"])
+        job.ran()
+        m = job.manifest()
+        del m["stages"]["corners"]  # stored before the stage existed
+        job.container.store["5/images/17/vggt/vggt_slam.json"] = json.dumps(m).encode()
+        out = job.run(queries=["car"])
+        assert job.ran() == ["corners"]  # no keyframes, reconstruction or search re-run
+        assert "output/corners/1-bottom-left.jpg" in out["urls"]
 
     def test_existing_reconstruction_gets_frame_features_without_rebuilding(self, job):
         job.run(queries=["car"])
