@@ -108,6 +108,23 @@ class CornersEndpoint(TestCase):
         # Source video came from the resolved entity's sas_url.
         dl_m.assert_called_once_with(entity.sas_url)
 
+    def test_expired_stored_sas_is_re_signed_before_download(self):
+        # The upload-time SAS expires; downloading it gave 500 "Signed expiry time ... must be after".
+        self.client.force_authenticate(user=self.user)
+        entity = VideoEntity()
+        entity.create_video(
+            account_id="7",
+            sas_url="https://sadronevideo.blob.core.windows.net/input/7/tour.mp4?se=2026-09-18&sig=old",
+        )
+        fresh = "https://sadronevideo.blob.core.windows.net/input/7/tour.mp4?sig=fresh"
+        dl, extract, sas = self._patches()
+        with dl as dl_m, extract, sas, \
+                patch("apps.videos.vehicles.fresh_source_url", return_value=fresh) as resign:
+            resp = self.client.put(self.url, {"account_id": "7", "video_id": entity.pk})
+        assert resp.status_code == status.HTTP_200_OK, resp.content
+        assert resign.call_args.args[1] == entity.sas_url
+        dl_m.assert_called_once_with(fresh)
+
     def test_explicit_sas_url_defaults_video_pk_to_zero(self):
         self.client.force_authenticate(user=self.user)
         dl, extract, sas = self._patches()

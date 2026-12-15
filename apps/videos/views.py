@@ -543,8 +543,11 @@ class CornersAPIView(APIView):
             from core.azure import blob as azure_blob
             from core.azure.survey_corners import extract_corner_frames
 
+            from apps.videos.vehicles import fresh_source_url
+
             cfg = AzureEnvironmentConfig.from_settings()
-            video_path = azure_blob.download_blob_to_temp(source_url)
+            # The SAS stored at upload time expires; re-sign it (as /vggt-slam does).
+            video_path = azure_blob.download_blob_to_temp(fresh_source_url(cfg, source_url))
             try:
                 frames = extract_corner_frames(video_path)
             finally:
@@ -877,7 +880,8 @@ class VggtSlamAPIView(APIView):
     """3D reconstruction + open-vocabulary semantic map of an account's video (VGGT pipeline).
 
     A direct tool endpoint like :class:`VehicleTrackingAPIView`. Runs the pipeline of
-    VGGT-SLAM-2-semantic.docx (see :mod:`apps.videos.vggt_slam`): keyframes -> one-pass VGGT
+    VGGT-SLAM-2-semantic.docx (see :mod:`apps.videos.vggt_slam`): keyframes -> survey-area corner
+    frames (as :class:`CornersAPIView`, in its ``corners/`` folder, reused when present) -> one-pass VGGT
     reconstruction -> approximate orthomosaic + occupancy grid -> dense CLIP features -> voxel
     fusion -> floor plane / navigation grid / map exports -> optional text queries. It takes
     minutes on a GPU, so it runs as a background job with per-stage checkpoints under::

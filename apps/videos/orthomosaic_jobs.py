@@ -134,6 +134,10 @@ def run_job(account_id, video_pk, source_url: str) -> Dict[str, Any]:
             config = AzureEnvironmentConfig.from_settings()
             # Fail fast on a box without Docker/ODM, before downloading a large video.
             ortho.resolve_engine(opts["backend"], opts["odm_image"], opts["odm_run"], None)
+            # The SAS stored at upload time expires; re-sign it (as /vggt-slam does).
+            from apps.videos.vehicles import fresh_source_url  # noqa: PLC0415
+
+            source_url = fresh_source_url(config, source_url)
             if persistent:
                 # Stable paths so the script's verified frame/model caches can be reused on re-runs.
                 work_dir = os.path.join(settings.DVSA_ORTHOMOSAIC_WORK_DIR, f"{account_id}-{video_pk}")

@@ -244,9 +244,12 @@ class TestPlan:
 
     def test_order_and_layout(self):
         stages = vggt_slam.plan(self.opts(), ["railway track"])
-        assert [s["name"] for s in stages] == ["keyframes", "reconstruct", "occupancy", "clip_features",
+        assert [s["name"] for s in stages] == ["keyframes", "corners", "reconstruct", "occupancy", "clip_features",
                                                "frame_features", "fuse", "navigation", "query:railway_track"]
-        ff = stages[4]
+        corners = stages[1]
+        assert corners["deps"] == [] and corners["outputs"] == []  # stored in the shared corners/ folder
+        assert corners["params"] == {"fps": 2.0, "width": 640}
+        ff = stages[5]
         assert ff["deps"] == ["keyframes"] and ff["outputs"] == ["data/frame_features"]
         assert ff["params"] == {"model": "ViT-L/14", "tags": aerial_tags.VERSION, "letterbox": True}
         assert stages[-1]["deps"] == ["keyframes", "reconstruct", "clip_features", "fuse", "frame_features"]
@@ -353,6 +356,13 @@ def job(monkeypatch, tmp_path):
         write(os.path.dirname(os.path.dirname(out_dir)), STAGE_FILES["keyframes"])
         return {"frames": 1}
 
+    def fake_corners(video, fps=2.0, width=640):
+        calls.append(("corners", [video]))
+        if "corners" in fail_on:
+            raise RuntimeError("cannot open video")
+        return [(label, b"jpg", {"frame_index": i, "time_s": float(i)})
+                for i, label in enumerate(["1-bottom-left", "2-top-left", "3-top-right", "4-bottom-right"])]
+
     config = mock.Mock(input_container="input")
     monkeypatch.setattr(vggt_slam, "unavailable_reason", lambda: None)
     monkeypatch.setattr(vggt_slam, "_checkouts", lambda: {
@@ -362,6 +372,7 @@ def job(monkeypatch, tmp_path):
     monkeypatch.setattr(vggt_slam, "_container_client", lambda cfg: container)
     monkeypatch.setattr(vggt_slam, "run_script", fake_run_script)
     monkeypatch.setattr(keyframes, "extract_keyframes", fake_keyframes)
+    monkeypatch.setattr("core.azure.survey_corners.extract_corner_frames", fake_corners)
     monkeypatch.setattr(vggt_slam.AzureEnvironmentConfig, "from_settings", classmethod(lambda cls: config))
     monkeypatch.setattr("apps.videos.vehicles.fresh_source_url", lambda cfg, url: url)
 
@@ -398,7 +409,7 @@ def job(monkeypatch, tmp_path):
 
 @pytest.mark.django_db
 class TestRunJob:
-    ALL = ["keyframes", "reconstruct_onepass.py", "occupancy_from_pointclouds.py", "extract_dense_clip.py",
+    ALL = ["keyframes", "corners", "reconstruct_onepass.py", "occupancy_from_pointclouds.py", "extract_dense_clip.py",
            "frame_features.py", "lift_and_fuse.py", "navigation_pipeline.py"]
 
     def test_full_run_uploads_layout_and_manifest(self, job):
@@ -437,6 +448,58 @@ class TestRunJob:
         assert ff[ff.index("--output_dir") + 1].endswith(os.path.join("data", "frame_features"))
         q = args["query_and_visualize.py"]
         assert q[q.index("--frame_features") + 1].endswith(os.path.join("frame_features", "frame_embeddings.npz"))
+
+    CORNER_BLOBS = [f"5/images/17/corners/{l}.jpg"
+                    for l in ("1-bottom-left", "2-top-left", "3-top-right", "4-bottom-right")]
+
+    def test_corners_go_to_the_shared_corners_folder_only(self, job):
+        out = job.run()
+        assert out["state"] == "completed", out
+        st = job.manifest()["stages"]["corners"]
+        assert st["status"] == "completed" and st["summary"] == {"corners": 4} and st["files"] == []
+        assert all(job.container.store[b] == b"jpg" for b in self.CORNER_BLOBS)
+        # no copies under vggt/, and not offered among the job's downloads
+        assert not any("/vggt/" in k and "corner" in k for k in job.container.store)
+        assert not any("corner" in u for u in out["urls"])
+
+    def test_stored_corners_are_reused_not_recomputed(self, job):
+        for b in self.CORNER_BLOBS:               # as PUT /corners left them
+            job.container.store[b] = b"from-corners-endpoint"
+        job.run()
+        assert "corners" not in job.ran()          # the routine never ran
+        st = job.manifest()["stages"]["corners"]
+        assert st["status"] == "completed" and st["summary"] == {"corners": 4, "reused": True}
+        assert all(job.container.store[b] == b"from-corners-endpoint" for b in self.CORNER_BLOBS)
+
+    def test_status_links_the_corner_frames_by_moniker(self, job):
+        job.run()
+        got = vggt_slam.status("5", 17)
+        assert [c["label"] for c in got["corners"]] == ["bottom-left", "top-left", "top-right", "bottom-right"]
+        assert got["corners"][1]["url"] == "https://sa/5/images/17/corners/2-top-left.jpg?sig=x"
+
+    def test_a_corners_failure_does_not_stop_the_reconstruction(self, job):
+        job.fail_on.add("corners")
+        out = job.run(queries=["car"])
+        assert out["state"] == "completed", out
+        assert job.ran() == self.ALL + ["query_and_visualize.py"]
+        st = job.manifest()["stages"]["corners"]
+        assert st["status"] == "failed" and "cannot open video" in st["error"]
+        assert not any("corner" in k for k in job.container.store)
+        # the next run tries only the corners again
+        job.fail_on.clear()
+        job.run(queries=["car"])
+        assert job.ran() == ["corners"]
+        assert job.manifest()["stages"]["corners"]["status"] == "completed"
+
+    def test_existing_reconstruction_gets_corners_without_rebuilding(self, job):
+        job.run(queries=["car"])
+        job.ran()
+        m = job.manifest()
+        del m["stages"]["corners"]  # stored before the stage existed
+        job.container.store["5/images/17/vggt/vggt_slam.json"] = json.dumps(m).encode()
+        job.run(queries=["car"])
+        assert job.ran() == []  # corners already stored: reused, no keyframes, reconstruction or search re-run
+        assert job.manifest()["stages"]["corners"]["status"] == "completed"
 
     def test_existing_reconstruction_gets_frame_features_without_rebuilding(self, job):
         job.run(queries=["car"])
@@ -496,7 +559,8 @@ class TestRunJob:
         job.run()
         job.ran()
         job.run(force=True)
-        assert job.ran() == self.ALL
+        # everything is rebuilt except the corner frames, which never change and are reused
+        assert job.ran() == [n for n in self.ALL if n != "corners"]
 
     def test_persistent_work_dir_reuses_video(self, job):
         wd = job.work_root
@@ -654,6 +718,70 @@ def test_one_unreadable_file_does_not_stop_the_other_downloads(tmp_path, monkeyp
     assert list(err.value.failed) == [bad] and "frame_0037.npz" in str(err.value)
     got = sorted(p.name for p in (tmp_path / "data" / "pointclouds").iterdir())
     assert got == ["frame_0036.npz", "frame_0038.npz"]  # the neighbours are cached for the next try
+
+
+# ------------------------------------------------------------------- orthomosaic choice
+STRAIGHT = [[0, 0], [10, 0], [20, 0], [30, 0], [40, 0]]
+# a lawnmower pass flown back over itself crosswise: each return leg crosses every outbound leg
+CRISS_CROSS = [[0, 0], [100, 0], [100, 10], [0, 10], [0, 20], [100, 20],
+               [50, 30], [50, -10], [60, -10], [60, 30], [70, 30], [70, -10]]
+
+
+def _occ_manifest(pixels, files=("output/orthomosaic_approx.png",)):
+    return {"stages": {"occupancy": {"status": "completed", "files": list(files),
+                                     "summary": {"trajectory": {"pixels_xy": pixels}}}}}
+
+
+class TestOrthomosaicChoice:
+    VGGT = {"output/orthomosaic_approx.png": "https://sa/approx.png?sig=x"}
+    ODM = "https://sa/orthomosaic.jpg?sig=x"
+
+    def test_path_crossings(self):
+        assert vggt_slam.path_crossings(STRAIGHT) == 0
+        assert vggt_slam.path_crossings([[0, 0], [10, 10], [10, 0], [0, 10]]) == 1   # one X
+        assert vggt_slam.path_crossings(CRISS_CROSS) >= vggt_slam.ORTHO_MAX_CROSSINGS
+        assert vggt_slam.path_crossings([]) == 0
+
+    def test_quality_needs_a_stored_flight_path(self):
+        assert vggt_slam.orthomosaic_quality({}) is None
+        assert vggt_slam.orthomosaic_quality(_occ_manifest(None)) is None
+        good = vggt_slam.orthomosaic_quality(_occ_manifest(STRAIGHT))
+        assert good == {"crossings": 0, "coherent": True, "reason": None}
+        poor = vggt_slam.orthomosaic_quality(_occ_manifest(CRISS_CROSS))
+        assert poor["coherent"] is False and f"crosses itself {poor['crossings']} times" in poor["reason"]
+
+    def test_stitched_orthomosaic_wins_whenever_it_exists(self):
+        # video 2: coherent path (0 crossings), yet the stitched 6001x5609 image beats the 529x601 3D view
+        got = vggt_slam.choose_orthomosaic(_occ_manifest(STRAIGHT), self.VGGT, self.ODM)
+        assert got["source"] == "odm" and got["url"] == self.ODM and got["replaced"] is True
+        assert got["quality"]["coherent"] is True
+
+    def test_coherent_3d_view_is_shown_when_nothing_is_stitched(self):
+        got = vggt_slam.choose_orthomosaic(_occ_manifest(STRAIGHT), self.VGGT, None)
+        assert got["source"] == "vggt" and got["url"] == self.VGGT["output/orthomosaic_approx.png"]
+
+    def test_criss_crossed_path_switches_to_the_stitched_orthomosaic(self):
+        got = vggt_slam.choose_orthomosaic(_occ_manifest(CRISS_CROSS), self.VGGT, self.ODM)
+        assert got["source"] == "odm" and got["file"] == "orthomosaic.jpg" and got["url"] == self.ODM
+        assert got["replaced"] is True and got["quality"]["coherent"] is False
+
+    def test_poor_3d_view_is_kept_when_nothing_can_replace_it(self):
+        got = vggt_slam.choose_orthomosaic(_occ_manifest(CRISS_CROSS), self.VGGT, None)
+        assert got["source"] == "vggt" and got["quality"]["coherent"] is False
+
+    def test_stitched_only_and_nothing(self):
+        assert vggt_slam.choose_orthomosaic({}, {}, self.ODM)["source"] == "odm"
+        assert vggt_slam.choose_orthomosaic({}, {}, None) is None
+
+    def test_status_lists_the_stitched_file_and_the_choice(self, monkeypatch):
+        manifest = {**_occ_manifest(CRISS_CROSS), "state": "completed"}
+        monkeypatch.setattr(vggt_slam, "load_manifest", lambda cfg, a, v: manifest)
+        monkeypatch.setattr(vggt_slam, "result_urls", lambda cfg, a, v, m: dict(self.VGGT))
+        monkeypatch.setattr(vggt_slam, "_odm_url", lambda cfg, a, v: self.ODM)
+        got = vggt_slam.status("5", 17, config=mock.Mock())
+        assert got["urls"]["orthomosaic.jpg"] == self.ODM
+        assert got["urls"]["output/orthomosaic_approx.png"]           # still downloadable
+        assert got["orthomosaic"]["source"] == "odm"
 
 
 # ------------------------------------------------------------------- frame features + tags

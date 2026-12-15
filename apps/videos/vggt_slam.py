@@ -12,9 +12,12 @@ every artefact next to the video's frames, in semantic-vggt-slam's own layout::
     {account_id}/images/{video_pk}/vggt/data/navigation/{floor_plane,occupancy_grid}.npz, exports/...
     {account_id}/images/{video_pk}/vggt/output/{orthomosaic_approx,orthomosaic_approx_trajectory,occupancy_grid}.png,
     {account_id}/images/{video_pk}/vggt/output/scene_aligned.ply
+    {account_id}/images/{video_pk}/corners/{1-bottom-left,...,4-bottom-right}.jpg  (shared with PUT /corners;
+        reused when present, never copied under vggt/)
     {account_id}/images/{video_pk}/vggt/output/<search_term>/heatmaps/*.png, result.json, highlight.ply
 
-Stages (in order): ``keyframes`` -> ``reconstruct`` (engine) -> ``occupancy`` -> ``clip_features``
+Stages (in order): ``keyframes`` -> ``corners`` (the four survey-area corner frames, as ``PUT
+/corners`` finds them; an optional extra whose failure does not stop the job) -> ``reconstruct`` (engine) -> ``occupancy`` -> ``clip_features``
 -> ``frame_features`` (one whole-frame CLIP vector + fixed aerial tags per keyframe) -> ``fuse`` ->
 ``navigation`` -> ``query:<term>`` per search term. Each stage has a fingerprint of
 its parameters and of the stages it depends on. The manifest is uploaded after every stage, so a
@@ -58,6 +61,8 @@ CLIP_MODEL = "ViT-L/14"
 FRAME_FEATURES_DIR = "data/frame_features"
 FRAME_EMBEDDINGS = f"{FRAME_FEATURES_DIR}/frame_embeddings.npz"
 FRAME_TAGS = f"{FRAME_FEATURES_DIR}/frame_tags.json"
+# Extras: a failure is recorded on the stage, and the rest of the job carries on without it.
+OPTIONAL_STAGES = ("corners",)
 _STATE_TTL = 24 * 3600
 _LOG_TAIL = 15
 
@@ -155,6 +160,8 @@ def plan(opts: Dict[str, Any], queries: List[str]) -> List[Dict[str, Any]]:
     specs = [
         ("keyframes", {"fps": opts["fps"], "max_frames": opts["max_frames"]}, [],
          ["data/keyframes"]),
+        # Survey-area corner frames (the /corners routine) from the source video; needs no GPU.
+        ("corners", {"fps": 2.0, "width": 640}, [], []),
         ("reconstruct", {"engine": opts["engine"], "checkpoint": opts["checkpoint"], "conf_percentile": 35.0,
                          "precision": opts["precision"], "cameras": True},
          ["keyframes"], ["data/pointclouds"]),
@@ -313,6 +320,97 @@ def result_urls(config: AzureEnvironmentConfig, account_id, video_pk, manifest: 
     return {n: azure_blob.read_sas_for_blob(config, f"{prefix}/{n}", ttl_hours=_sas_hours()) for n in sorted(names)}
 
 
+# ---------------------------------------------------------------------------- corner frames
+def corners_prefix(account_id, video_pk) -> str:
+    """Folder of the four survey-area corner frames, shared with ``PUT /corners``."""
+    return f"{account_id}/images/{video_pk}/corners"
+
+
+def corners_blob_names(account_id, video_pk) -> Dict[str, str]:
+    """Moniker (``bottom-left``, ``top-left``, ``top-right``, ``bottom-right``) -> blob name."""
+    from core.azure.survey_corners import CORNER_LABELS  # noqa: PLC0415
+
+    return {label.split("-", 1)[1]: f"{corners_prefix(account_id, video_pk)}/{label}.jpg"
+            for label in CORNER_LABELS}
+
+
+def corner_urls(config, account_id, video_pk) -> List[Dict[str, str]]:
+    """Read links for the stored corner frames, ordered bottom-left, top-left, top-right, bottom-right."""
+    from core.azure import blob as azure_blob  # noqa: PLC0415
+
+    container = _container_client(config)
+    return [{"label": moniker, "url": azure_blob.read_sas_for_blob(config, name, ttl_hours=_sas_hours())}
+            for moniker, name in corners_blob_names(account_id, video_pk).items()
+            if container.get_blob_client(name).exists()]
+
+
+# ---------------------------------------------------------------------------- orthomosaic choice
+ORTHO_APPROX = "output/orthomosaic_approx.png"
+ODM_ORTHO = "orthomosaic.jpg"
+# A flight path that crosses itself this often gives a fragmented top-down view from the 3D map.
+ORTHO_MAX_CROSSINGS = 4
+
+
+def path_crossings(points: List[List[float]]) -> int:
+    """How many times a polyline crosses itself (proper crossings of non-adjacent segments)."""
+    pts = [(float(p[0]), float(p[1])) for p in points or [] if p is not None and len(p) >= 2]
+    segs = list(zip(pts, pts[1:]))
+
+    def orient(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    n = 0
+    for i, (p1, p2) in enumerate(segs):
+        for q1, q2 in segs[i + 2:]:
+            if orient(q1, q2, p1) * orient(q1, q2, p2) < 0 and orient(p1, p2, q1) * orient(p1, p2, q2) < 0:
+                n += 1
+    return n
+
+
+def orthomosaic_quality(manifest: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Whether the 3D map's top-down view is coherent, judged by its stored flight path, or ``None``."""
+    occ = (manifest.get("stages") or {}).get("occupancy") or {}
+    if occ.get("status") != COMPLETED:
+        return None
+    pixels = ((occ.get("summary") or {}).get("trajectory") or {}).get("pixels_xy")
+    if not pixels or len(pixels) < 4:
+        return None
+    crossings = path_crossings(pixels)
+    coherent = crossings < ORTHO_MAX_CROSSINGS
+    reason = None if coherent else (f"The flight path crosses itself {crossings} times, so the top-down view "
+                                    "from the 3D map is fragmented.")
+    return {"crossings": crossings, "coherent": coherent, "reason": reason}
+
+
+def choose_orthomosaic(manifest: Dict[str, Any], urls: Dict[str, str],
+                       odm_url: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The one orthomosaic to show: the stitched one whenever stored, else the 3D map's view.
+
+    ``urls`` are the job's minted result URLs; ``odm_url`` is the stitched ``orthomosaic.jpg``
+    (``/orthomosaic``) when it exists. The stitched image is full resolution and gap-free, so it
+    beats the 3D map's low-resolution top-down view on every video measured (videos 1 and 2).
+    ``quality`` (flight-path crossings) still says when a 3D-only view is poor and worth replacing.
+    """
+    quality = orthomosaic_quality(manifest)
+    vggt_url = urls.get(ORTHO_APPROX)
+    if odm_url:
+        return {"source": "odm", "file": ODM_ORTHO, "url": odm_url, "quality": quality,
+                "replaced": bool(vggt_url)}
+    if vggt_url:
+        return {"source": "vggt", "file": ORTHO_APPROX, "url": vggt_url, "quality": quality}
+    return None
+
+
+def _odm_url(config, account_id, video_pk) -> Optional[str]:
+    try:
+        from apps.videos import orthomosaic_jobs  # noqa: PLC0415
+
+        return orthomosaic_jobs.result_url(config, account_id, video_pk)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("stitched orthomosaic lookup failed: %s", exc)
+        return None
+
+
 # ---------------------------------------------------------------------------- running
 def _semaphore() -> threading.BoundedSemaphore:
     global _slots
@@ -358,6 +456,25 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
         video = ctx["fetch_video"]()
         return {"summary": keyframes.extract_keyframes(video, p("data", "keyframes"), fps=spec["params"]["fps"],
                                                        max_frames=spec["params"]["max_frames"])}
+
+    def _corners(spec):
+        # The corner frames never change for a video: reuse the ones PUT /corners stored, else
+        # extract them once into that same folder. Nothing is written under vggt/.
+        from azure.storage.blob import ContentSettings  # noqa: PLC0415
+
+        from core.azure.survey_corners import extract_corner_frames  # noqa: PLC0415
+
+        container = _container_client(ctx["config"])
+        names = corners_blob_names(ctx["account_id"], ctx["video_pk"])
+        if all(container.get_blob_client(n).exists() for n in names.values()):
+            return {"summary": {"corners": len(names), "reused": True}}
+        frames = extract_corner_frames(ctx["fetch_video"](), fps=spec["params"]["fps"],
+                                       width=spec["params"]["width"])
+        folder = corners_prefix(ctx["account_id"], ctx["video_pk"])
+        for label, jpg, _meta in frames:
+            container.get_blob_client(f"{folder}/{label}.jpg").upload_blob(
+                jpg, overwrite=True, content_settings=ContentSettings(content_type="image/jpeg"))
+        return {"summary": {"corners": len(frames)}}
 
     def _reconstruct(spec):
         shutil.rmtree(p("data", "pointclouds"), ignore_errors=True)
@@ -406,7 +523,7 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
         shutil.rmtree(p("output", query_slug(prm["query"])), ignore_errors=True)
         return script("query_and_visualize.py", query_args(w, prm["query"], p("output"), prm["voxel_size"]))
 
-    return {"keyframes": _keyframes, "reconstruct": _reconstruct, "occupancy": _occupancy,
+    return {"keyframes": _keyframes, "corners": _corners, "reconstruct": _reconstruct, "occupancy": _occupancy,
             "clip_features": _clip, "frame_features": _frame_features, "fuse": _fuse, "navigation": _navigation,
             "query": _query}
 
@@ -512,7 +629,8 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
                     video_holder["path"] = path
                 return video_holder["path"]
 
-            ctx = {"work_dir": work_dir, "checkouts": checkouts, "fetch_video": fetch_video}
+            ctx = {"work_dir": work_dir, "checkouts": checkouts, "fetch_video": fetch_video,
+                   "config": config, "account_id": account_id, "video_pk": video_pk}
             runners = _stage_runners(ctx)
             by_name = {s["name"]: s for s in stages}
 
@@ -536,7 +654,20 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
                                                "params": spec["params"], "started_at": _now()}
                 _save_manifest(config, prefix, work_dir, manifest)
                 runner = runners["query" if current.startswith("query:") else current]
-                result = runner(spec) or {}
+                if current in OPTIONAL_STAGES:
+                    try:
+                        result = runner(spec) or {}
+                    except Exception as exc:  # noqa: BLE001 - an extra must not stop the job
+                        logger.warning("vggt-slam optional stage %s for video %s failed: %s", current, video_pk, exc)
+                        old = previous.pop(current, None)
+                        manifest["stages"][current] = (
+                            {**old, "rerun_error": str(exc)[:1000], "rerun_failed_at": _now()}
+                            if old and old.get("status") == COMPLETED
+                            else {**manifest["stages"][current], "status": FAILED, "error": str(exc)[:1000]})
+                        _save_manifest(config, prefix, work_dir, manifest)
+                        continue
+                else:
+                    result = runner(spec) or {}
                 previous.pop(current, None)  # uploading replaces the stored outputs
                 files = _upload_paths(config, prefix, work_dir, spec["outputs"])
                 manifest["stages"][current].update(
@@ -604,6 +735,15 @@ def status(account_id, video_pk, config: Optional[AzureEnvironmentConfig] = None
         state["urls"] = result_urls(config, account_id, video_pk, manifest)
     except Exception as exc:  # noqa: BLE001
         logger.info("vggt url minting failed: %s", exc)
+    urls = state.get("urls") or {}
+    odm_url = _odm_url(config, account_id, video_pk)
+    if odm_url and "urls" in state:
+        state["urls"][ODM_ORTHO] = odm_url
+    state["orthomosaic"] = choose_orthomosaic(manifest, urls, odm_url)
+    try:
+        state["corners"] = corner_urls(config, account_id, video_pk)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("corner frame lookup failed: %s", exc)
     return state
 
 
@@ -1047,13 +1187,15 @@ def overview(account_id, video_pk, config: Optional[AzureEnvironmentConfig] = No
     parts.append("Ask about a specific object or place, for example “where is the footbridge?”, "
                  "to find where it appears in the flight.")
 
-    image_url = None
-    if "output/orthomosaic_approx.png" in (occ_stage.get("files") or []):
+    urls = {}
+    if ORTHO_APPROX in (occ_stage.get("files") or []):
         try:
             from core.azure import blob as azure_blob  # noqa: PLC0415
 
-            image_url = azure_blob.read_sas_for_blob(config, f"{prefix}/output/orthomosaic_approx.png",
-                                                     ttl_hours=_sas_hours())
+            urls[ORTHO_APPROX] = azure_blob.read_sas_for_blob(config, f"{prefix}/{ORTHO_APPROX}",
+                                                              ttl_hours=_sas_hours())
         except Exception as exc:  # noqa: BLE001
             logger.info("vggt orthomosaic url failed: %s", exc)
-    return {"text": " ".join(parts), "image_url": image_url}
+    # The stitched orthomosaic when stored, else the 3D map's view (same choice as the status).
+    chosen = choose_orthomosaic(manifest, urls, _odm_url(config, account_id, video_pk))
+    return {"text": " ".join(parts), "image_url": chosen["url"] if chosen else None}
