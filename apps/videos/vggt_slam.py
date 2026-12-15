@@ -384,16 +384,15 @@ def orthomosaic_quality(manifest: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 def choose_orthomosaic(manifest: Dict[str, Any], urls: Dict[str, str],
                        odm_url: Optional[str]) -> Optional[Dict[str, Any]]:
-    """The one orthomosaic to show: the 3D map's when coherent, else the stitched one when stored.
+    """The one orthomosaic to show: the stitched one whenever stored, else the 3D map's view.
 
     ``urls`` are the job's minted result URLs; ``odm_url`` is the stitched ``orthomosaic.jpg``
-    (``/orthomosaic``) when it exists. A poor 3D view is still returned when nothing can replace it.
+    (``/orthomosaic``) when it exists. The stitched image is full resolution and gap-free, so it
+    beats the 3D map's low-resolution top-down view on every video measured (videos 1 and 2).
+    ``quality`` (flight-path crossings) still says when a 3D-only view is poor and worth replacing.
     """
     quality = orthomosaic_quality(manifest)
     vggt_url = urls.get(ORTHO_APPROX)
-    poor = bool(quality) and not quality["coherent"]
-    if vggt_url and not poor:
-        return {"source": "vggt", "file": ORTHO_APPROX, "url": vggt_url, "quality": quality}
     if odm_url:
         return {"source": "odm", "file": ODM_ORTHO, "url": odm_url, "quality": quality,
                 "replaced": bool(vggt_url)}
@@ -1197,6 +1196,6 @@ def overview(account_id, video_pk, config: Optional[AzureEnvironmentConfig] = No
                                                               ttl_hours=_sas_hours())
         except Exception as exc:  # noqa: BLE001
             logger.info("vggt orthomosaic url failed: %s", exc)
-    # The 3D map's view when coherent; the stitched orthomosaic when the flight path criss-crosses.
+    # The stitched orthomosaic when stored, else the 3D map's view (same choice as the status).
     chosen = choose_orthomosaic(manifest, urls, _odm_url(config, account_id, video_pk))
     return {"text": " ".join(parts), "image_url": chosen["url"] if chosen else None}

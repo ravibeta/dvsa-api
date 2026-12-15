@@ -750,8 +750,14 @@ class TestOrthomosaicChoice:
         poor = vggt_slam.orthomosaic_quality(_occ_manifest(CRISS_CROSS))
         assert poor["coherent"] is False and f"crosses itself {poor['crossings']} times" in poor["reason"]
 
-    def test_coherent_3d_view_wins_even_when_a_stitched_one_exists(self):
+    def test_stitched_orthomosaic_wins_whenever_it_exists(self):
+        # video 2: coherent path (0 crossings), yet the stitched 6001x5609 image beats the 529x601 3D view
         got = vggt_slam.choose_orthomosaic(_occ_manifest(STRAIGHT), self.VGGT, self.ODM)
+        assert got["source"] == "odm" and got["url"] == self.ODM and got["replaced"] is True
+        assert got["quality"]["coherent"] is True
+
+    def test_coherent_3d_view_is_shown_when_nothing_is_stitched(self):
+        got = vggt_slam.choose_orthomosaic(_occ_manifest(STRAIGHT), self.VGGT, None)
         assert got["source"] == "vggt" and got["url"] == self.VGGT["output/orthomosaic_approx.png"]
 
     def test_criss_crossed_path_switches_to_the_stitched_orthomosaic(self):
