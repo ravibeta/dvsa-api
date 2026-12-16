@@ -349,6 +349,10 @@ ORTHO_APPROX = "output/orthomosaic_approx.png"
 ODM_ORTHO = "orthomosaic.jpg"
 # A flight path that crosses itself this often gives a fragmented top-down view from the 3D map.
 ORTHO_MAX_CROSSINGS = 4
+# Stitched vs 3D view: at least this many matching features means both show the same map.
+ORTHO_MIN_MATCHES = 30
+ORTHO_CHOICE = "orthomosaic_choice.json"
+_ortho_lock = threading.Lock()
 
 
 def path_crossings(points: List[List[float]]) -> int:
@@ -382,23 +386,129 @@ def orthomosaic_quality(manifest: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return {"crossings": crossings, "coherent": coherent, "reason": reason}
 
 
-def choose_orthomosaic(manifest: Dict[str, Any], urls: Dict[str, str],
-                       odm_url: Optional[str]) -> Optional[Dict[str, Any]]:
-    """The one orthomosaic to show: the stitched one whenever stored, else the 3D map's view.
+def orthomosaic_agreement(stitched: bytes, approx: bytes, long_edge: int = 900) -> Dict[str, Any]:
+    """How well the stitched orthomosaic matches the 3D map's top-down view.
+
+    SIFT features on both images at the same working size, ratio-tested, then a RANSAC similarity
+    fit; ``matches`` is the inlier count. The 3D view may be mirrored, so both ways are tried.
+    Measured: video 2 (same map) 131, video 1 (fragmented 3D) 7, video 3 (failed stitch) 4.
+    """
+    import cv2  # noqa: PLC0415
+    import numpy as np  # noqa: PLC0415
+
+    def load(data):
+        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            raise ValueError("unreadable image")
+        h, w = img.shape[:2]
+        s_ = long_edge / max(h, w)
+        img = cv2.resize(img, (max(1, int(w * s_)), max(1, int(h * s_))),
+                         interpolation=cv2.INTER_AREA if s_ < 1 else cv2.INTER_CUBIC)
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        nodata = ((hsv[..., 2] > 235) & (hsv[..., 1] < 20)) | (hsv[..., 2] < 12)
+        mask = cv2.erode((~nodata).astype(np.uint8) * 255, np.ones((5, 5), np.uint8))
+        return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), mask
+
+    sift = cv2.SIFT_create(4000)
+    ga, ma = load(stitched)
+    gb, mb = load(approx)
+    ka, da = sift.detectAndCompute(ga, ma)
+    best = {"matches": 0, "mirrored": False}
+    for mirrored in (False, True):
+        g2, m2 = (cv2.flip(gb, 1), cv2.flip(mb, 1)) if mirrored else (gb, mb)
+        kb, db = sift.detectAndCompute(g2, m2)
+        if da is None or db is None or len(da) < 2 or len(db) < 2:
+            continue
+        good = [m[0] for m in cv2.BFMatcher().knnMatch(da, db, k=2)
+                if len(m) == 2 and m[0].distance < 0.8 * m[1].distance]
+        if len(good) < 8:
+            continue
+        src = np.float32([ka[m.queryIdx].pt for m in good])
+        dst = np.float32([kb[m.trainIdx].pt for m in good])
+        _, inliers = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=8.0)
+        n = int(inliers.sum()) if inliers is not None else 0
+        if n > best["matches"]:
+            best = {"matches": n, "mirrored": mirrored}
+    return best
+
+
+def choose_orthomosaic(manifest: Dict[str, Any], urls: Dict[str, str], odm_url: Optional[str],
+                       agreement: Optional[Callable[[], Optional[Dict[str, Any]]]] = None
+                       ) -> Optional[Dict[str, Any]]:
+    """The better of the two orthomosaics for this video, decided per video.
 
     ``urls`` are the job's minted result URLs; ``odm_url`` is the stitched ``orthomosaic.jpg``
-    (``/orthomosaic``) when it exists. The stitched image is full resolution and gap-free, so it
-    beats the 3D map's low-resolution top-down view on every video measured (videos 1 and 2).
-    ``quality`` (flight-path crossings) still says when a 3D-only view is poor and worth replacing.
+    (``/orthomosaic``) when it exists; ``agreement`` lazily returns :func:`orthomosaic_agreement`
+    (only called when both images exist and the 3D view is coherent). Rules:
+
+    1. only one exists -> that one;
+    2. the 3D view is poor (flight path crosses itself) -> stitched;
+    3. the stitched image matches the 3D view -> stitched (same map, far higher resolution);
+    4. otherwise the stitched build failed (smeared / wrong geometry) -> 3D view.
     """
     quality = orthomosaic_quality(manifest)
     vggt_url = urls.get(ORTHO_APPROX)
-    if odm_url:
-        return {"source": "odm", "file": ODM_ORTHO, "url": odm_url, "quality": quality,
-                "replaced": bool(vggt_url)}
-    if vggt_url:
-        return {"source": "vggt", "file": ORTHO_APPROX, "url": vggt_url, "quality": quality}
-    return None
+    stitched = {"source": "odm", "file": ODM_ORTHO, "url": odm_url, "quality": quality}
+    three_d = {"source": "vggt", "file": ORTHO_APPROX, "url": vggt_url, "quality": quality}
+    if not (vggt_url and odm_url):
+        if odm_url:
+            return {**stitched, "rule": "only", "reason": None}
+        if vggt_url:
+            return {**three_d, "rule": "only", "reason": (quality or {}).get("reason")}
+        return None
+    if quality and not quality["coherent"]:
+        return {**stitched, "rule": "3d_poor", "replaced": True,
+                "reason": f"{quality['reason']} The stitched orthomosaic is shown instead."}
+    agree = agreement() if agreement else None
+    if agree is None:  # comparison unavailable this time: the 3D view is geometrically sound
+        return {**three_d, "rule": "unchecked", "reason": None}
+    n = agree.get("matches", 0)
+    if n >= ORTHO_MIN_MATCHES:
+        return {**stitched, "rule": "agrees", "replaced": True, "agreement": agree,
+                "reason": (f"The stitched orthomosaic matches the 3D map ({n} matching features) "
+                           "at a much higher resolution, so it is shown.")}
+    return {**three_d, "rule": "disagrees", "agreement": agree,
+            "reason": (f"The stitched orthomosaic does not match the 3D map (only {n} matching "
+                       "features), so the 3D view is shown.")}
+
+
+def _blob_etag(container, name: str) -> Optional[str]:
+    try:
+        return str(container.get_blob_client(name).get_blob_properties().etag)
+    except Exception:  # noqa: BLE001 - missing blob or no access
+        return None
+
+
+def stored_agreement(config, account_id, video_pk) -> Optional[Dict[str, Any]]:
+    """:func:`orthomosaic_agreement` for this video, computed once per pair of image versions.
+
+    Cached in ``vggt/orthomosaic_choice.json`` keyed by both blobs' ETags, so the few-second
+    comparison runs again only after either image is rebuilt. ``None`` if it cannot be computed.
+    """
+    from core.azure.orthomosaic import orthomosaic_blob_name  # noqa: PLC0415
+
+    prefix = blob_prefix(account_id, video_pk)
+    stitched_name = orthomosaic_blob_name(account_id, video_pk)
+    approx_name = f"{prefix}/{ORTHO_APPROX}"
+    cache_name = f"{prefix}/{ORTHO_CHOICE}"
+    try:
+        container = _container_client(config)
+        key = {"stitched_etag": _blob_etag(container, stitched_name),
+               "approx_etag": _blob_etag(container, approx_name)}
+        if not all(key.values()):
+            return None
+        with _ortho_lock:
+            cached = _read_blob_json(config, cache_name) or {}
+            if all(cached.get(k) == v for k, v in key.items()) and cached.get("agreement"):
+                return cached["agreement"]
+            agree = orthomosaic_agreement(container.get_blob_client(stitched_name).download_blob().readall(),
+                                          container.get_blob_client(approx_name).download_blob().readall())
+            container.get_blob_client(cache_name).upload_blob(
+                json.dumps({**key, "agreement": agree, "checked_at": _now()}).encode(), overwrite=True)
+            return agree
+    except Exception as exc:  # noqa: BLE001
+        logger.info("orthomosaic comparison for video %s failed: %s", video_pk, exc)
+        return None
 
 
 def _odm_url(config, account_id, video_pk) -> Optional[str]:
@@ -739,7 +849,8 @@ def status(account_id, video_pk, config: Optional[AzureEnvironmentConfig] = None
     odm_url = _odm_url(config, account_id, video_pk)
     if odm_url and "urls" in state:
         state["urls"][ODM_ORTHO] = odm_url
-    state["orthomosaic"] = choose_orthomosaic(manifest, urls, odm_url)
+    state["orthomosaic"] = choose_orthomosaic(manifest, urls, odm_url,
+                                              lambda: stored_agreement(config, account_id, video_pk))
     try:
         state["corners"] = corner_urls(config, account_id, video_pk)
     except Exception as exc:  # noqa: BLE001
@@ -1196,6 +1307,7 @@ def overview(account_id, video_pk, config: Optional[AzureEnvironmentConfig] = No
                                                               ttl_hours=_sas_hours())
         except Exception as exc:  # noqa: BLE001
             logger.info("vggt orthomosaic url failed: %s", exc)
-    # The stitched orthomosaic when stored, else the 3D map's view (same choice as the status).
-    chosen = choose_orthomosaic(manifest, urls, _odm_url(config, account_id, video_pk))
+    # The better of the stitched orthomosaic and the 3D map's view (same choice as the status).
+    chosen = choose_orthomosaic(manifest, urls, _odm_url(config, account_id, video_pk),
+                                lambda: stored_agreement(config, account_id, video_pk))
     return {"text": " ".join(parts), "image_url": chosen["url"] if chosen else None}
