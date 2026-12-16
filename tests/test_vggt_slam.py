@@ -216,10 +216,30 @@ def test_flight_path_lands_on_the_ground_point_below_each_camera(plane):
     ground = np.c_[rng.uniform(-1, 1, 500), rng.uniform(-1, 1, 500), np.full(500, 0.55)]
     aligned = occ.align_to_ground(ground, np.array(plane))
     min_xy, cell = aligned[:, :2].min(axis=0), 0.01
-    px = occ.camera_pixels(cams, np.array(plane), min_xy, cell)
-    expected = (occ.align_to_ground(below, np.array(plane))[:, :2] - min_xy) / cell
-    assert np.allclose(px, expected)
+    H = 300
+    px = occ.camera_pixels(cams, np.array(plane), min_xy, cell, H)
+    uv = (occ.align_to_ground(below, np.array(plane))[:, :2] - min_xy) / cell
+    assert np.allclose(px, np.c_[uv[:, 0], H - uv[:, 1]])
+    # the path's pixel falls in the very cell the ground point below the camera paints
+    col, row = occ.ground_cells(occ.align_to_ground(below, np.array(plane))[:, :2], min_xy, cell, 300, H)
+    assert np.array_equal(np.floor(px).astype(int), np.c_[col, row])
     assert occ.align_to_ground(cams, np.array(plane))[:, 2].min() > 0.5   # cameras are above the ground
+
+
+def test_orthomosaic_is_seen_from_above_not_mirrored():
+    # +Z points at the drone, so from above +X is right and +Y is up: east of a point is to its
+    # right, north of it is higher up the image (a smaller row). Video 2's image matched the
+    # stitched orthomosaic only when flipped before this fix.
+    occ = _load_script("occupancy_from_pointclouds.py")
+    xy = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])           # origin, east, north
+    col, row = occ.ground_cells(xy, np.array([0.0, 0.0]), 0.1, 11, 11)
+    assert col[1] > col[0] and row[1] == row[0]                   # east: right, same row
+    assert row[2] < row[0] and col[2] == col[0]                   # north: up the image
+    # a counter-clockwise loop in the world stays counter-clockwise on screen (y flipped back)
+    loop = np.array([[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]])
+    c, r = occ.ground_cells(loop, np.array([0.0, 0.0]), 0.1, 11, 11)
+    x, y = c.astype(float), -r.astype(float)
+    assert 0.5 * np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y) > 0
 
 
 def test_draw_trajectory_white_line_and_coloured_ends():
@@ -418,7 +438,7 @@ class TestRunJob:
         assert job.ran() == self.ALL + ["query_and_visualize.py"]
         m = job.manifest()
         assert m["state"] == "completed" and m["params"]["voxel_size"] == 0.004
-        assert m["upstream"]["vggt"]["commit"] == "aaa" and m["lineage"]["scripts_version"] == "dvsa-4"
+        assert m["upstream"]["vggt"]["commit"] == "aaa" and m["lineage"]["scripts_version"] == "dvsa-5"
         assert all(s["status"] == "completed" for s in m["stages"].values())
         keys = set(job.container.store)
         for rel in ("data/keyframes/frame_0001.jpg", "data/pointclouds/frame_0001.npz",
