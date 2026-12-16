@@ -385,7 +385,7 @@ def job(monkeypatch, tmp_path):
 
     config = mock.Mock(input_container="input")
     monkeypatch.setattr(vggt_slam, "unavailable_reason", lambda: None)
-    monkeypatch.setattr(vggt_slam, "_checkouts", lambda: {
+    monkeypatch.setattr(vggt_slam, "_checkouts", lambda engine_name="onepass": {
         "vggt": {"path": "/x/vggt", "url": "u", "ref": "main", "commit": "aaa"},
         "semantic-vggt-slam": {"path": "/x/sem", "url": "u", "ref": "main", "commit": "bbb"}})
     monkeypatch.setattr(lineage, "drift", lambda checkouts: [])
@@ -438,7 +438,7 @@ class TestRunJob:
         assert job.ran() == self.ALL + ["query_and_visualize.py"]
         m = job.manifest()
         assert m["state"] == "completed" and m["params"]["voxel_size"] == 0.004
-        assert m["upstream"]["vggt"]["commit"] == "aaa" and m["lineage"]["scripts_version"] == "dvsa-5"
+        assert m["upstream"]["vggt"]["commit"] == "aaa" and m["lineage"]["scripts_version"] == "dvsa-6"
         assert all(s["status"] == "completed" for s in m["stages"].values())
         keys = set(job.container.store)
         for rel in ("data/keyframes/frame_0001.jpg", "data/pointclouds/frame_0001.npz",
@@ -614,9 +614,142 @@ def test_disabled_by_default():
     assert "VGGT_ALLOWED" in vggt_slam.unavailable_reason()
 
 
-@override_settings(VGGT_ALLOWED="true", DVSA_VGGT_ENGINE="slam")
-def test_slam_engine_reserved():
+@override_settings(VGGT_ALLOWED="true", DVSA_VGGT_ENGINE="nope")
+def test_unknown_engine_reported():
     assert "not implemented" in vggt_slam.unavailable_reason()
+
+
+@override_settings(VGGT_ALLOWED="true", DVSA_VGGT_ENGINE="slam")
+def test_slam_engine_needs_its_modules(monkeypatch):
+    monkeypatch.setattr("core.vggt_slam.runtime_missing", lambda: None)
+    monkeypatch.setattr(vggt_slam.shutil, "which", lambda name: "/usr/bin/git")
+    monkeypatch.setattr(vggt_slam, "_first_missing", lambda mods: "gtsam" if "gtsam" in mods else None)
+    assert "requirements/vggt-slam.txt" in vggt_slam.unavailable_reason()
+    monkeypatch.setattr(vggt_slam, "_first_missing", lambda mods: None)
+    assert vggt_slam.unavailable_reason() is None
+
+
+# ----------------------------------------------------------------------------- slam engine
+class TestSlamEngine:
+    def test_options_take_more_keyframes(self):
+        with override_settings(DVSA_VGGT_ENGINE="slam"):
+            assert vggt_slam.options()["max_frames"] == 400
+        with override_settings(DVSA_VGGT_ENGINE="slam", DVSA_VGGT_SLAM_MAX_FRAMES=120):
+            assert vggt_slam.options()["max_frames"] == 120
+        with override_settings(DVSA_VGGT_ENGINE="onepass"):
+            assert vggt_slam.options()["max_frames"] == 60
+
+    def test_onepass_reconstruct_params_unchanged(self):
+        stages = vggt_slam.plan(TestPlan().opts(), [])
+        assert stages[2]["params"] == {"engine": "onepass", "checkpoint": "facebook/VGGT-1B-Commercial",
+                                       "conf_percentile": 35.0, "precision": "bf16", "cameras": True}
+
+    def test_slam_params_and_rebuild(self):
+        one = {s["name"]: s for s in vggt_slam.plan(TestPlan().opts(), [])}
+        slam = {s["name"]: s for s in vggt_slam.plan(TestPlan().opts(engine="slam"), [])}
+        assert slam["reconstruct"]["params"]["submap_size"] == 16
+        assert slam["reconstruct"]["params"]["max_loops"] == 1
+        assert one["keyframes"]["fingerprint"] == slam["keyframes"]["fingerprint"]
+        assert one["clip_features"]["fingerprint"] == slam["clip_features"]["fingerprint"]
+        for name in ("reconstruct", "occupancy", "fuse", "navigation"):
+            assert one[name]["fingerprint"] != slam[name]["fingerprint"], name
+
+    def test_slam_repos_are_pinned_and_only_for_slam(self, monkeypatch):
+        assert set(lineage.repos_for("onepass")) == {"vggt", "semantic-vggt-slam"}
+        assert set(lineage.repos_for("slam")) == {"vggt", "semantic-vggt-slam", "vggt-slam", "salad"}
+        seen = {}
+
+        def fake_checkout(name, url, ref, home, hours):
+            seen[name] = ref
+            return {"path": f"/x/{name}", "url": url, "ref": ref, "commit": "c"}
+
+        monkeypatch.setattr("core.vggt_slam.upstream.ensure_checkout", fake_checkout)
+        vggt_slam._checkouts("slam")
+        assert seen["vggt-slam"] == lineage.VGGT_SLAM_COMMIT and seen["salad"] == lineage.SALAD_COMMIT
+        assert seen["vggt"] == "main"
+
+    def test_reconstruct_stage_passes_slam_arguments(self, monkeypatch, tmp_path):
+        calls = []
+        monkeypatch.setattr(vggt_slam, "run_script",
+                            lambda script, args, cwd, pythonpath: calls.append((script, args, pythonpath)) or "ok")
+        ctx = {"work_dir": str(tmp_path), "checkouts": {n: {"path": f"/x/{n}"} for n in lineage.REPOS},
+               "fetch_video": None, "config": None, "account_id": 2, "video_pk": 1}
+        spec = {s["name"]: s for s in vggt_slam.plan(TestPlan().opts(engine="slam"), [])}["reconstruct"]
+        vggt_slam._stage_runners(ctx)["reconstruct"](spec)
+        script, args, paths = calls[0]
+        assert script.endswith("reconstruct_slam.py")
+        assert args[args.index("--min_inliers") + 1] == "40" and args[args.index("--lc_thres") + 1] == "0.95"
+        assert paths == ["/x/vggt", "/x/vggt-slam", "/x/salad"]
+
+
+class TestReconstructSlamScript:
+    @pytest.fixture(scope="class")
+    def rs(self):
+        pytest.importorskip("cv2")
+        pytest.importorskip("torch")
+        return _load_script("reconstruct_slam.py")
+
+    def test_submaps_share_one_frame(self, rs):
+        frames = [f"f{i:02d}" for i in range(35)]
+        chunks = rs.submap_chunks(frames, 16)
+        assert [len(c) for c in chunks] == [17, 17, 3]
+        assert chunks[0][-1] == chunks[1][0] and chunks[1][-1] == chunks[2][0]
+        assert rs.submap_chunks(frames[:17], 16) == [frames[:17]]  # no submap of just the shared frame
+        assert rs.submap_chunks(frames[:5], 16) == [frames[:5]]
+
+    @staticmethod
+    def _scene(seed):
+        import cv2
+
+        rng = np.random.default_rng(seed)
+        img = np.full((300, 520, 3), 90, np.uint8)
+        for _ in range(80):
+            colour = tuple(int(v) for v in rng.integers(0, 255, 3))
+            x, y = int(rng.integers(0, 520)), int(rng.integers(0, 300))
+            kind = rng.integers(3)
+            if kind == 0:
+                cv2.circle(img, (x, y), int(rng.integers(4, 30)), colour, -1)
+            elif kind == 1:
+                cv2.line(img, (x, y), (int(rng.integers(0, 520)), int(rng.integers(0, 300))), colour,
+                         int(rng.integers(1, 5)))
+            else:
+                box = cv2.boxPoints(((x, y), (int(rng.integers(8, 50)), int(rng.integers(8, 50))),
+                                     float(rng.integers(0, 90)))).astype(np.int32)
+                cv2.fillPoly(img, [box], colour)
+        return img
+
+    def test_orb_check_accepts_the_same_place_only(self, rs):
+        img = self._scene(3)
+        _, same = rs.orb_inliers(img, np.roll(img, (12, 20), axis=(0, 1)))
+        _, other = rs.orb_inliers(img, self._scene(4))
+        assert same >= 40 > other  # measured: 889 vs 11
+
+    def test_runner_adds_match_ratio_for_loop_candidates(self, rs, monkeypatch):
+        import torch
+
+        monkeypatch.setattr(rs, "orb_inliers", lambda a, b: (90, 55))
+        model = lambda images: {"depth": torch.ones(1, 2, 4, 4, 1, dtype=torch.bfloat16)}  # noqa: E731
+        runner = rs.VggtRunner(model, min_inliers=40)
+        frames = torch.zeros(2, 3, 4, 4)
+        out = runner(frames)
+        assert "image_match_ratio" not in out and out["depth"].dtype == torch.float32
+        assert runner(frames, compute_similarity=True)["image_match_ratio"] == 1.0
+        runner.min_inliers = 60
+        assert runner(frames, compute_similarity=True)["image_match_ratio"] == 0.0
+        assert [c["accepted"] for c in runner.checks] == [True, False]
+
+    def test_points_stay_in_camera_frame(self, rs, monkeypatch):
+        import sys
+        import types
+
+        geometry = types.ModuleType("vggt.utils.geometry")
+        geometry.depth_to_cam_coords_points = lambda depth, k: np.dstack([depth * 0, depth * 0, depth])
+        monkeypatch.setitem(sys.modules, "vggt", types.ModuleType("vggt"))
+        monkeypatch.setitem(sys.modules, "vggt.utils", types.ModuleType("vggt.utils"))
+        monkeypatch.setitem(sys.modules, "vggt.utils.geometry", geometry)
+        depth = np.full((3, 4, 5, 1), 2.0)
+        pts = rs.camera_points(depth, np.zeros((3, 3, 4)), np.tile(np.eye(3), (3, 1, 1)))
+        assert pts.shape == (3, 4, 5, 3) and np.all(pts[..., 2] == 2.0)
 
 
 @override_settings(VGGT_ALLOWED="true")

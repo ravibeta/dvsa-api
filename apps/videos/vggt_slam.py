@@ -56,7 +56,11 @@ logger = logging.getLogger("apps.videos")
 
 QUEUED, RUNNING, COMPLETED, FAILED, NONE = "queued", "running", "completed", "failed", "none"
 MANIFEST = "vggt_slam.json"
-ENGINES = {"onepass": "reconstruct_onepass.py"}  # "slam" (VGGT-SLAM 2.0) is reserved for later
+# onepass: one VGGT pass over all keyframes. slam: VGGT-SLAM 2.0 submaps in a pose graph with
+# SALAD loop closure (needs requirements/vggt-slam.txt and gtsam-develop; see docker/vggt).
+ENGINES = {"onepass": "reconstruct_onepass.py", "slam": "reconstruct_slam.py"}
+# Imported only by the slam engine's subprocess.
+SLAM_MODULES = ("gtsam", "pytorch_lightning", "pytorch_metric_learning", "termcolor")
 CLIP_MODEL = "ViT-L/14"
 FRAME_FEATURES_DIR = "data/frame_features"
 FRAME_EMBEDDINGS = f"{FRAME_FEATURES_DIR}/frame_embeddings.npz"
@@ -102,11 +106,15 @@ def default_voxel_size() -> float:
 
 
 def options(voxel_size: Optional[float] = None) -> Dict[str, Any]:
+    eng = engine()
+    # One pass holds every keyframe in GPU memory at once (60 fit in 8 GiB); the slam engine
+    # holds one submap at a time, so it takes keyframes at the full rate for longer videos.
+    frames = _setting("DVSA_VGGT_SLAM_MAX_FRAMES", 400) if eng == "slam" else _setting("DVSA_VGGT_MAX_FRAMES", 60)
     return dict(
-        engine=engine(),
+        engine=eng,
         checkpoint=str(_setting("DVSA_VGGT_CHECKPOINT", "facebook/VGGT-1B-Commercial")),
         fps=float(_setting("DVSA_VGGT_FPS", 1.25)),
-        max_frames=int(_setting("DVSA_VGGT_MAX_FRAMES", 60)),
+        max_frames=int(frames),
         voxel_size=float(voxel_size if voxel_size is not None else default_voxel_size()),
         precision=str(_setting("DVSA_VGGT_PRECISION", "bf16")).strip().lower(),
     )
@@ -123,8 +131,25 @@ def unavailable_reason() -> Optional[str]:
     missing = runtime_missing()
     if missing:
         return f"{missing} is not installed (pip install -r requirements/vggt.txt)"
+    if engine() == "slam":
+        missing = _first_missing(SLAM_MODULES)
+        if missing:
+            return (f"{missing} is not installed (the slam engine runs in docker/vggt, or: pip install -r "
+                    "requirements/vggt-slam.txt and gtsam-develop)")
     if shutil.which("git") is None and not os.path.isdir(os.path.join(_home(), "vggt", ".git")):
         return "git is required to download the VGGT upstream repositories"
+    return None
+
+
+def _first_missing(modules) -> Optional[str]:
+    import importlib.util  # noqa: PLC0415
+
+    for name in modules:
+        try:
+            if importlib.util.find_spec(name) is None:
+                return name
+        except (ImportError, ValueError):
+            return name
     return None
 
 
@@ -154,6 +179,18 @@ def _fingerprint(name: str, params: Dict[str, Any], deps: List[str], fps: Dict[s
     return hashlib.sha256(body.encode()).hexdigest()[:16]
 
 
+def _reconstruct_params(opts: Dict[str, Any]) -> Dict[str, Any]:
+    params = {"engine": opts["engine"], "checkpoint": opts["checkpoint"], "conf_percentile": 35.0,
+              "precision": opts["precision"], "cameras": True}
+    if opts["engine"] == "slam":  # onepass parameters (and so stored fingerprints) are unchanged
+        params.update(SLAM_DEFAULTS)
+    return params
+
+
+# reconstruct_slam.py arguments: VGGT-SLAM's defaults, plus the ORB/RANSAC loop check.
+SLAM_DEFAULTS = {"submap_size": 16, "lc_thres": 0.95, "max_loops": 1, "min_inliers": 40}
+
+
 def plan(opts: Dict[str, Any], queries: List[str]) -> List[Dict[str, Any]]:
     """Ordered stage specs with fingerprints for these options and search terms."""
     vs = opts["voxel_size"]
@@ -162,9 +199,7 @@ def plan(opts: Dict[str, Any], queries: List[str]) -> List[Dict[str, Any]]:
          ["data/keyframes"]),
         # Survey-area corner frames (the /corners routine) from the source video; needs no GPU.
         ("corners", {"fps": 2.0, "width": 640}, [], []),
-        ("reconstruct", {"engine": opts["engine"], "checkpoint": opts["checkpoint"], "conf_percentile": 35.0,
-                         "precision": opts["precision"], "cameras": True},
-         ["keyframes"], ["data/pointclouds"]),
+        ("reconstruct", _reconstruct_params(opts), ["keyframes"], ["data/pointclouds"]),
         ("occupancy", {"grid_res": 600, "obstacle_height": 0.025, "trajectory": True, "north_up": True},
          ["reconstruct"],
          ["output/orthomosaic_approx.png", "output/orthomosaic_approx_trajectory.png", "output/occupancy_grid.png",
@@ -590,11 +625,15 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
     def _reconstruct(spec):
         shutil.rmtree(p("data", "pointclouds"), ignore_errors=True)
         prm = spec["params"]
-        return script(ENGINES[prm["engine"]],
-                      ["--keyframes", p("data", "keyframes"), "--pointclouds", p("data", "pointclouds"),
-                       "--checkpoint", prm["checkpoint"], "--conf_percentile", str(prm["conf_percentile"]),
-                       "--precision", prm["precision"]],
-                      [ctx["checkouts"]["vggt"]["path"]])
+        args = ["--keyframes", p("data", "keyframes"), "--pointclouds", p("data", "pointclouds"),
+                "--checkpoint", prm["checkpoint"], "--conf_percentile", str(prm["conf_percentile"]),
+                "--precision", prm["precision"]]
+        paths = [ctx["checkouts"]["vggt"]["path"]]
+        if prm["engine"] == "slam":
+            for key in SLAM_DEFAULTS:
+                args += [f"--{key}", str(prm[key])]
+            paths += [ctx["checkouts"]["vggt-slam"]["path"], ctx["checkouts"]["salad"]["path"]]
+        return script(ENGINES[prm["engine"]], args, paths)
 
     def _occupancy(spec):
         prm = spec["params"]
@@ -672,13 +711,13 @@ def _summary_file(work_dir: str, spec: Dict[str, Any]) -> Optional[Dict[str, Any
     return None
 
 
-def _checkouts() -> Dict[str, Dict[str, str]]:
+def _checkouts(engine_name: str = "onepass") -> Dict[str, Dict[str, str]]:
     from core.vggt_slam import lineage, upstream  # noqa: PLC0415
 
     hours = float(_setting("DVSA_VGGT_UPDATE_HOURS", 24))
     out = {}
-    for name, repo in lineage.REPOS.items():
-        ref = str(_setting(repo["ref_setting"], "main"))
+    for name, repo in lineage.repos_for(engine_name).items():
+        ref = str(_setting(repo["ref_setting"], repo.get("default_ref", "main")))
         out[name] = upstream.ensure_checkout(name, repo["url"], ref, _home(), hours)
     return out
 
@@ -722,7 +761,7 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
             manifest.setdefault("stages", {})
             manifest["params"] = {**opts, "queries": list(queries or [])}
 
-            checkouts = _checkouts()
+            checkouts = _checkouts(opts["engine"])
             manifest["upstream"] = {n: {k: c[k] for k in ("url", "ref", "commit")} for n, c in checkouts.items()}
             drift = lineage.drift({n: c["path"] for n, c in checkouts.items()})
             manifest["lineage"] = {"scripts_version": lineage.SCRIPTS_VERSION, "drift": drift}

@@ -1,4 +1,4 @@
-# Pipeline script lineage (scripts version `dvsa-5`)
+# Pipeline script lineage (scripts version `dvsa-6`)
 
 Every script used by `/api/v1/videos/vggt-slam/`, where it came from, and what dvsa-api
 changed. The machine-readable copy is `core/vggt_slam/lineage.py`; each job records the upstream
@@ -12,6 +12,10 @@ Hashes are SHA-256 of the origin file with line endings normalised to LF.
 |---|---|---|---|
 | `vggt` | <https://github.com/facebookresearch/vggt> | `DVSA_VGGT_REF` (default `main`) | VGGT License (commercial use permitted, except military; Acceptable Use Policy) |
 | `semantic-vggt-slam` | <https://github.com/Nitai7846/semantic-vggt-slam> | `DVSA_SEMANTIC_VGGT_SLAM_REF` (default `main`) | Apache-2.0 |
+| `vggt-slam` (engine `slam` only) | <https://github.com/MIT-SPARK/VGGT-SLAM> | `DVSA_VGGT_SLAM_REF` (default: pinned `35327ac28b7d193df9ccc39ba6346052bb6f1207`) | BSD-2-Clause |
+| `salad` (engine `slam` only) | <https://github.com/Dominic101/salad> | `DVSA_SALAD_REF` (default: pinned `33ca9c0ca1e10cbb21efc0d6a5fcb6d45688e42d`) | GPL-3.0 |
+
+`vggt-slam` and `salad` are pinned because `reconstruct_slam.py` patches their internals at run time.
 
 Model weights are downloaded from Hugging Face: `DVSA_VGGT_CHECKPOINT` (default
 `facebook/VGGT-1B-Commercial`, gated) and OpenAI CLIP `ViT-L/14` (MIT).
@@ -83,5 +87,30 @@ Stage `frame_features` runs this script once per reconstruction. It reads only t
 
 A search matches its term against every frame's stored tags literally, ignoring case and simple plurals; the term is never rewritten. Every matching keyframe is returned as `tag_matches`, even when the term matches in only one frame.
 
-## Planned: engine `slam` (VGGT-SLAM 2.0)
-Not implemented. See the project notes on licensing. MIT-SPARK's `VGGT_SPARK` fork is CC-BY-NC-4.0, and SALAD loop closure is GPL-3.0.
+## `reconstruct_slam.py` (engine `slam`, dvsa-6)
+Origin: the driver loop of MIT-SPARK/VGGT-SLAM `main.py@35327ac` (BSD-2-Clause). Its `vggt_slam` package and
+Dominic101/salad are imported from the pinned downloads; nothing in them is edited on disk.
+
+The output is the same as `reconstruct_onepass.py` (`<frame>.npz`, `cameras.json`, `reconstruction.json`), so the
+later stages are unchanged. The keyframes are cut into submaps of `submap_size` (16) new frames, and each submap
+shares one frame with the previous one. Each submap is one VGGT pass, and the submaps are joined in VGGT-SLAM's
+SL(4) pose graph (GTSAM). SALAD finds a frame in an earlier submap that looks like the same place (descriptor
+distance below `lc_thres`, 0.95). If the check below passes, the two frames go through VGGT together, and the
+result is added to the graph as a loop closure.
+
+Changes, applied at run time:
+1. Meta's VGGT and `DVSA_VGGT_CHECKPOINT` replace the `VGGT_SPARK` fork (CC-BY-NC-4.0) and the non-commercial
+   `facebook/VGGT-1B` weights that `main.py` uses.
+2. `solver.unproject_depth_map_to_point_map` returns camera-frame points (Meta's `depth_to_cam_coords_points`).
+   The fork's function of that name returns camera-frame points; Meta's returns points in the submap's world frame,
+   which the pose graph would transform a second time.
+3. Loop check: the fork's `model(..., compute_similarity=True)` and `image_match_ratio` don't exist in Meta's
+   VGGT. The two frames are checked with ORB features and a RANSAC fundamental matrix instead; `min_inliers` (40)
+   inliers accept the loop.
+4. The viser viewer, which binds 0.0.0.0:8080, is replaced by a no-op.
+5. Keyframes come from the keyframes stage (up to `DVSA_VGGT_SLAM_MAX_FRAMES`, default 400, at 1.25 fps). VGGT-SLAM's
+   optical-flow keyframe selection is not used.
+6. The aggregator runs in bf16 under autocast, the track head is dropped, and outputs are cast to float32.
+7. The SALAD checkpoint is downloaded from serizba/salad's v1.0.0 release into torch hub's checkpoint folder.
+
+`reconstruction.json` also records the submaps, the loop candidates, every ORB check and the accepted loop closures.

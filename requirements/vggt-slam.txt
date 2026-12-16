@@ -1,0 +1,12 @@
+# Extra modules for the VGGT `slam` engine (DVSA_VGGT_ENGINE=slam): VGGT-SLAM 2.0 (MIT-SPARK, BSD-2)
+# and SALAD loop closure (Dominic101/salad, GPL-3.0) are downloaded at run time and import these.
+# Install on top of requirements/vggt.txt, keeping the installed torch (see docker/vggt/Dockerfile):
+#
+#   pip install -r requirements/vggt-slam.txt
+#
+# Also needs gtsam-develop (SL(4) pose graph; Linux/macOS wheels only), which
+# docker/vggt/Dockerfile installs with --no-deps (see the note in requirements/vggt.txt).
+termcolor>=2.4
+pytorch-lightning>=2.4
+# SALAD's model constructor builds its training loss even for inference.
+pytorch-metric-learning>=2.5
