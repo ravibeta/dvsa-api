@@ -216,10 +216,30 @@ def test_flight_path_lands_on_the_ground_point_below_each_camera(plane):
     ground = np.c_[rng.uniform(-1, 1, 500), rng.uniform(-1, 1, 500), np.full(500, 0.55)]
     aligned = occ.align_to_ground(ground, np.array(plane))
     min_xy, cell = aligned[:, :2].min(axis=0), 0.01
-    px = occ.camera_pixels(cams, np.array(plane), min_xy, cell)
-    expected = (occ.align_to_ground(below, np.array(plane))[:, :2] - min_xy) / cell
-    assert np.allclose(px, expected)
+    H = 300
+    px = occ.camera_pixels(cams, np.array(plane), min_xy, cell, H)
+    uv = (occ.align_to_ground(below, np.array(plane))[:, :2] - min_xy) / cell
+    assert np.allclose(px, np.c_[uv[:, 0], H - uv[:, 1]])
+    # the path's pixel falls in the very cell the ground point below the camera paints
+    col, row = occ.ground_cells(occ.align_to_ground(below, np.array(plane))[:, :2], min_xy, cell, 300, H)
+    assert np.array_equal(np.floor(px).astype(int), np.c_[col, row])
     assert occ.align_to_ground(cams, np.array(plane))[:, 2].min() > 0.5   # cameras are above the ground
+
+
+def test_orthomosaic_is_seen_from_above_not_mirrored():
+    # +Z points at the drone, so from above +X is right and +Y is up: east of a point is to its
+    # right, north of it is higher up the image (a smaller row). Video 2's image matched the
+    # stitched orthomosaic only when flipped before this fix.
+    occ = _load_script("occupancy_from_pointclouds.py")
+    xy = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])           # origin, east, north
+    col, row = occ.ground_cells(xy, np.array([0.0, 0.0]), 0.1, 11, 11)
+    assert col[1] > col[0] and row[1] == row[0]                   # east: right, same row
+    assert row[2] < row[0] and col[2] == col[0]                   # north: up the image
+    # a counter-clockwise loop in the world stays counter-clockwise on screen (y flipped back)
+    loop = np.array([[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]])
+    c, r = occ.ground_cells(loop, np.array([0.0, 0.0]), 0.1, 11, 11)
+    x, y = c.astype(float), -r.astype(float)
+    assert 0.5 * np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y) > 0
 
 
 def test_draw_trajectory_white_line_and_coloured_ends():
@@ -418,7 +438,7 @@ class TestRunJob:
         assert job.ran() == self.ALL + ["query_and_visualize.py"]
         m = job.manifest()
         assert m["state"] == "completed" and m["params"]["voxel_size"] == 0.004
-        assert m["upstream"]["vggt"]["commit"] == "aaa" and m["lineage"]["scripts_version"] == "dvsa-4"
+        assert m["upstream"]["vggt"]["commit"] == "aaa" and m["lineage"]["scripts_version"] == "dvsa-5"
         assert all(s["status"] == "completed" for s in m["stages"].values())
         keys = set(job.container.store)
         for rel in ("data/keyframes/frame_0001.jpg", "data/pointclouds/frame_0001.npz",
@@ -750,11 +770,30 @@ class TestOrthomosaicChoice:
         poor = vggt_slam.orthomosaic_quality(_occ_manifest(CRISS_CROSS))
         assert poor["coherent"] is False and f"crosses itself {poor['crossings']} times" in poor["reason"]
 
-    def test_stitched_orthomosaic_wins_whenever_it_exists(self):
-        # video 2: coherent path (0 crossings), yet the stitched 6001x5609 image beats the 529x601 3D view
-        got = vggt_slam.choose_orthomosaic(_occ_manifest(STRAIGHT), self.VGGT, self.ODM)
-        assert got["source"] == "odm" and got["url"] == self.ODM and got["replaced"] is True
-        assert got["quality"]["coherent"] is True
+    # measured on the real images: video 2 (same map) 131 matches, video 3 (failed stitch) 4
+    def test_stitched_image_that_matches_the_3d_map_is_shown(self):
+        got = vggt_slam.choose_orthomosaic(_occ_manifest(STRAIGHT), self.VGGT, self.ODM,
+                                           lambda: {"matches": 131, "mirrored": True})
+        assert got["source"] == "odm" and got["url"] == self.ODM and got["rule"] == "agrees"
+        assert "131 matching features" in got["reason"]
+
+    def test_stitched_image_that_does_not_match_the_3d_map_loses(self):
+        got = vggt_slam.choose_orthomosaic(_occ_manifest(STRAIGHT), self.VGGT, self.ODM,
+                                           lambda: {"matches": 4, "mirrored": False})
+        assert got["source"] == "vggt" and got["rule"] == "disagrees"
+        assert got["url"] == self.VGGT["output/orthomosaic_approx.png"]
+        assert "does not match the 3D map (only 4 matching features)" in got["reason"]
+
+    def test_without_a_comparison_the_coherent_3d_view_is_kept(self):
+        got = vggt_slam.choose_orthomosaic(_occ_manifest(STRAIGHT), self.VGGT, self.ODM, lambda: None)
+        assert got["source"] == "vggt" and got["rule"] == "unchecked"
+
+    def test_poor_3d_view_needs_no_comparison(self):
+        def never():
+            raise AssertionError("compared although the 3D view is poor")
+
+        got = vggt_slam.choose_orthomosaic(_occ_manifest(CRISS_CROSS), self.VGGT, self.ODM, never)
+        assert got["source"] == "odm" and got["rule"] == "3d_poor"   # video 1
 
     def test_coherent_3d_view_is_shown_when_nothing_is_stitched(self):
         got = vggt_slam.choose_orthomosaic(_occ_manifest(STRAIGHT), self.VGGT, None)
@@ -772,6 +811,71 @@ class TestOrthomosaicChoice:
     def test_stitched_only_and_nothing(self):
         assert vggt_slam.choose_orthomosaic({}, {}, self.ODM)["source"] == "odm"
         assert vggt_slam.choose_orthomosaic({}, {}, None) is None
+
+    def test_agreement_tells_the_same_map_from_a_different_one(self):
+        import cv2
+
+        def synthetic_map(seed):
+            # fields, roofs and roads: the kind of structure a real top-down view has
+            rng = np.random.default_rng(seed)
+            img = np.full((300, 220, 3), (60, 140, 70), np.uint8)
+            for _ in range(45):  # roofs at random angles
+                cx, cy = int(rng.integers(0, 220)), int(rng.integers(0, 300))
+                w, h = int(rng.integers(8, 34)), int(rng.integers(6, 26))
+                box = cv2.boxPoints(((cx, cy), (w, h), float(rng.uniform(0, 180)))).astype(np.int32)
+                cv2.fillPoly(img, [box], tuple(int(c) for c in rng.integers(30, 230, 3)))
+            for _ in range(15):  # trees
+                c = (int(rng.integers(0, 220)), int(rng.integers(0, 300)))
+                cv2.circle(img, c, int(rng.integers(3, 10)), (20, int(rng.integers(60, 110)), 20), -1)
+            return img
+
+        ground, other = synthetic_map(0), synthetic_map(1)
+        enc = lambda img, ext: cv2.imencode(ext, img)[1].tobytes()  # noqa: E731
+        big = cv2.resize(ground, (880, 1200), interpolation=cv2.INTER_CUBIC)   # same map, 4x the pixels
+        same = vggt_slam.orthomosaic_agreement(enc(big, ".jpg"), enc(ground, ".png"))
+        mirrored = vggt_slam.orthomosaic_agreement(enc(big, ".jpg"), enc(cv2.flip(ground, 1), ".png"))
+        different = vggt_slam.orthomosaic_agreement(enc(big, ".jpg"), enc(other, ".png"))
+        assert same["matches"] >= vggt_slam.ORTHO_MIN_MATCHES and same["mirrored"] is False
+        assert mirrored["matches"] >= vggt_slam.ORTHO_MIN_MATCHES and mirrored["mirrored"] is True
+        assert different["matches"] < vggt_slam.ORTHO_MIN_MATCHES
+
+    def test_comparison_runs_once_per_pair_of_image_versions(self, monkeypatch):
+        store, etags = {}, {}
+
+        class Blob:
+            def __init__(self, name):
+                self.name = name
+
+            def get_blob_properties(self):
+                if self.name not in store:
+                    raise KeyError(self.name)
+                return mock.Mock(etag=etags[self.name])
+
+            def exists(self):
+                return self.name in store
+
+            def download_blob(self):
+                return mock.Mock(readall=lambda: store[self.name])
+
+            def upload_blob(self, data, overwrite=True):
+                store[self.name] = data
+                etags[self.name] = f"e{len(etags)}"
+
+        container = mock.Mock(get_blob_client=Blob)
+        monkeypatch.setattr(vggt_slam, "_container_client", lambda cfg: container)
+        runs = []
+        monkeypatch.setattr(vggt_slam, "orthomosaic_agreement",
+                            lambda a, b: runs.append(1) or {"matches": 131, "mirrored": True})
+        assert vggt_slam.stored_agreement(None, "5", 2) is None          # nothing stored yet
+        for name in ("5/images/2/orthomosaic.jpg", "5/images/2/vggt/output/orthomosaic_approx.png"):
+            Blob(name).upload_blob(b"img")
+        assert vggt_slam.stored_agreement(None, "5", 2)["matches"] == 131
+        assert vggt_slam.stored_agreement(None, "5", 2)["matches"] == 131
+        assert len(runs) == 1                                             # cached by ETag
+        assert json.loads(store["5/images/2/vggt/orthomosaic_choice.json"])["agreement"]["matches"] == 131
+        Blob("5/images/2/orthomosaic.jpg").upload_blob(b"rebuilt")       # new version -> compare again
+        vggt_slam.stored_agreement(None, "5", 2)
+        assert len(runs) == 2
 
     def test_status_lists_the_stitched_file_and_the_choice(self, monkeypatch):
         manifest = {**_occ_manifest(CRISS_CROSS), "state": "completed"}

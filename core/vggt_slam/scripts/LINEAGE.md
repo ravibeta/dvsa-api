@@ -1,4 +1,4 @@
-# Pipeline script lineage (scripts version `dvsa-4`)
+# Pipeline script lineage (scripts version `dvsa-5`)
 
 Every script used by `/api/v1/videos/vggt-slam/`, where it came from, and what dvsa-api
 changed. The machine-readable copy is `core/vggt_slam/lineage.py`; each job records the upstream
@@ -69,6 +69,8 @@ Origin: the owner's `video_to_occupancy.py`, sha256 `29daf4c3b0949a837775534e7ca
 4. **Fix:** the plane normal now points toward the first camera, instead of following the `normal[2] >= 0` rule. In VGGT's camera frame +Z points at the ground, so the old rule made rooftops and trees negative: the elevation test flagged dips, and the orthomosaic painted the ground over the canopy. A normal anti-parallel to +Z is rotated 180° about X, which avoids the degenerate Rodrigues case.
 
 5. (dvsa-2) Flight path: the camera centres from `cameras.json` go through the same ground alignment and pixel mapping as the points, and are drawn as a solid white line (green dot = first keyframe, red dot = last) on a copy of the orthomosaic, `orthomosaic_approx_trajectory.png`. `orthomosaic_approx.png` is unchanged.
+
+6. **Fix (dvsa-5):** the image is now seen from above. The aligned frame has +Z towards the drone, so +Y runs up the page, but rows were filled in +Y order, which runs down the page. As a result, `orthomosaic_approx.png`, `occupancy_grid.png` and the flight path showed the ground seen from below, mirrored left to right. Found by matching video 2's image against the stitched `orthomosaic.jpg`: they matched only when one was flipped. Rows are now flipped, as `navigation_pipeline.py` already does for `orthomosaic_2d.png`. The occupancy stage gains the parameter `north_up`, so stored results are rebuilt on the next run.
 
 Known caveat, kept as tested: `scene_aligned.ply` holds the cleaned cloud *before* plane alignment.
 

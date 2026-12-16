@@ -5,7 +5,7 @@ Lineage
 -------
 Origin   : owner's ``video_to_occupancy.py`` (VGGT-SLAM-2-semantic.docx), sha256 (LF)
            29daf4c3b0949a837775534e7caf478d6ef3e7e84fa75d014facb931565c65a5
-Version  : dvsa-2
+Version  : dvsa-5
 Changes  :
   1. Step 1 (ffmpeg) and the VGGT forward pass are removed: the points, colours and confidence
      mask are read from the ``<frame>.npz`` files written by the reconstruction engine
@@ -26,6 +26,10 @@ Changes  :
      the same ground alignment and pixel mapping as the points and are drawn as a solid white
      line (green dot = first keyframe, red dot = last) on a copy of the orthomosaic,
      ``orthomosaic_approx_trajectory.png``. ``orthomosaic_approx.png`` is unchanged.
+  7. FIX (dvsa-5): the image is seen from above. The aligned frame has +Z towards the drone, so
+     +Y runs up the page, but rows were filled in +Y order (downwards): the orthomosaic, the
+     occupancy grid and the flight path were the ground seen from below, mirrored left to right.
+     Rows are now flipped, as ``navigation_pipeline.py`` already does for ``orthomosaic_2d.png``.
 
 Kept as tested (known caveat, see LINEAGE.md): ``scene_aligned.ply`` holds the outlier-cleaned
 cloud *before* the plane alignment.
@@ -101,10 +105,26 @@ def load_cameras(pointcloud_dir):
     return np.array([c["center"] for c in cams], dtype=np.float64).reshape(-1, 3) if cams else None
 
 
-def camera_pixels(centers, plane_model, min_xy, cell_size):
-    """Orthomosaic pixel (x, y) of each camera's ground point, with the same mapping as the points."""
-    aligned = align_to_ground(centers, plane_model)
-    return (aligned[:, :2] - min_xy) / cell_size
+def ground_cells(xy, min_xy, cell_size, width, height):
+    """Image (column, row) of each ground-plane point, seen from above.
+
+    The aligned frame has +Z towards the drone, so seen from above +X runs right and +Y runs up the
+    page. Image rows run downwards, so the row is flipped (as navigation_pipeline does); without the
+    flip the orthomosaic is the ground seen from below, i.e. mirrored.
+    """
+    uv = (np.asarray(xy) - min_xy) / cell_size
+    col = np.clip(np.floor(uv[:, 0]).astype(int), 0, width - 1)
+    row = np.clip(height - 1 - np.floor(uv[:, 1]).astype(int), 0, height - 1)
+    return col, row
+
+
+def camera_pixels(centers, plane_model, min_xy, cell_size, height):
+    """Orthomosaic pixel (x, y) of each camera's ground point, with the same mapping as the points.
+
+    Continuous coordinates whose floor is the cell :func:`ground_cells` gives the same point.
+    """
+    uv = (align_to_ground(centers, plane_model)[:, :2] - min_xy) / cell_size
+    return np.c_[uv[:, 0], height - uv[:, 1]]
 
 
 def draw_trajectory(ortho_rgb, pixels):
@@ -157,8 +177,7 @@ def main():
     W = int(np.ceil((max_xy[0] - min_xy[0]) / cell_size)) + 1
     H = int(np.ceil((max_xy[1] - min_xy[1]) / cell_size)) + 1
 
-    gx = np.clip(((aligned_pts[:, 0] - min_xy[0]) / cell_size).astype(int), 0, W - 1)
-    gy = np.clip(((aligned_pts[:, 1] - min_xy[1]) / cell_size).astype(int), 0, H - 1)
+    gx, gy = ground_cells(aligned_pts[:, :2], min_xy, cell_size, W, H)  # seen from above, not mirrored
     z = aligned_pts[:, 2]
     cell = gy * W + gx
 
@@ -191,7 +210,7 @@ def main():
     trajectory = None
     centers = load_cameras(args.pointclouds)
     if centers is not None and len(centers):
-        px = camera_pixels(centers, plane_model, min_xy, cell_size)
+        px = camera_pixels(centers, plane_model, min_xy, cell_size, H)
         path_rgb = draw_trajectory(ortho_rgb, px)
         cv2.imwrite(os.path.join(args.output, "orthomosaic_approx_trajectory.png"),
                     cv2.cvtColor(path_rgb, cv2.COLOR_RGB2BGR))

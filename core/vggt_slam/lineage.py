@@ -13,7 +13,7 @@ import hashlib
 import os
 from typing import Dict, List
 
-SCRIPTS_VERSION = "dvsa-4"
+SCRIPTS_VERSION = "dvsa-5"
 
 SEMANTIC_COMMIT = "d2367570d99bd2990da5215bb83e8cb1c312aff7"
 
