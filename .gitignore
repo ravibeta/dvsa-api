@@ -222,3 +222,6 @@ __marimo__/
 
 # Local startup scripts hold Azure keys and machine paths; never commit them
 /local-startup-scripts/
+.cursor/
+CLAUDE.md
+dvsa-api.code-workspace
