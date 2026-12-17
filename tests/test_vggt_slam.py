@@ -168,6 +168,18 @@ class TestNavigationPipeline:
         assert sorted(nav.top_point_per_cell(cell, height).tolist()) == [1, 3]
 
 
+def test_load_points_cap_keeps_every_keyframe(tmp_path):
+    occ = _load_script("occupancy_from_pointclouds.py")
+    for i in range(4):
+        pts = np.full((10, 10, 3), float(i), np.float32)
+        np.savez(tmp_path / f"frame_{i:04d}.npz", pointcloud=pts, mask=np.ones((10, 10), bool),
+                 colors=np.zeros((10, 10, 3), np.uint8))
+    allp, _ = occ.load_points(str(tmp_path))
+    capped, cols = occ.load_points(str(tmp_path), max_points=100)
+    assert len(allp) == 400 and len(capped) == len(cols) == 100
+    assert sorted(set(capped[:, 0])) == [0.0, 1.0, 2.0, 3.0]  # every keyframe still contributes
+
+
 @pytest.mark.parametrize("plane", [[0.0, 0.0, 1.0, -0.55], [0.0, 0.0, -1.0, 0.55],          # RANSAC sign either way
                                    [-0.0143, -0.0131, 0.9998, -0.5505]])                  # the tested run's plane
 def test_occupancy_alignment_puts_elevated_points_above_ground(plane):
@@ -653,6 +665,35 @@ class TestSlamEngine:
         assert one["clip_features"]["fingerprint"] == slam["clip_features"]["fingerprint"]
         for name in ("reconstruct", "occupancy", "fuse", "navigation"):
             assert one[name]["fingerprint"] != slam[name]["fingerprint"], name
+
+    def test_crossings_do_not_mark_a_slam_map_poor(self):
+        zigzag = [[0, 0], [10, 10], [0, 10], [10, 0], [0, 5], [10, 5], [5, 0], [5, 10]]
+        occ = {"status": "completed", "summary": {"trajectory": {"pixels_xy": zigzag}}}
+        one = vggt_slam.orthomosaic_quality({"engine": "onepass", "stages": {"occupancy": occ}})
+        slam = vggt_slam.orthomosaic_quality({"engine": "slam", "stages": {"occupancy": occ}})
+        assert one["coherent"] is False and slam["coherent"] is None and slam["crossings"] == one["crossings"]
+        urls = {vggt_slam.ORTHO_APPROX: "https://x/approx.png"}
+        manifest = {"engine": "slam", "stages": {"occupancy": occ}}
+        choice = vggt_slam.choose_orthomosaic(manifest, urls, "https://x/odm.jpg",
+                                              agreement=lambda: {"matches": 4, "mirrored": False})
+        assert choice["rule"] == "disagrees" and choice["source"] == "vggt"
+
+    def test_dense_stages_cap_points_for_slam_only(self, monkeypatch, tmp_path):
+        one = {s["name"]: s for s in vggt_slam.plan(TestPlan().opts(), [])}
+        slam = {s["name"]: s for s in vggt_slam.plan(TestPlan().opts(engine="slam"), [])}
+        assert "max_points" not in one["occupancy"]["params"] and "max_points" not in one["navigation"]["params"]
+        assert slam["occupancy"]["params"]["max_points"] == slam["navigation"]["params"]["max_points"] == 8_000_000
+        calls = []
+        monkeypatch.setattr(vggt_slam, "run_script",
+                            lambda script, args, cwd, pythonpath: calls.append(args) or "ok")
+        ctx = {"work_dir": str(tmp_path), "checkouts": {}, "fetch_video": None, "config": None,
+               "account_id": 2, "video_pk": 1}
+        runners = vggt_slam._stage_runners(ctx)
+        runners["occupancy"](slam["occupancy"])
+        runners["navigation"](slam["navigation"])
+        runners["occupancy"](one["occupancy"])
+        assert calls[0][-2:] == ["--max_points", "8000000"] and calls[1][-2:] == ["--max_points", "8000000"]
+        assert "--max_points" not in calls[2]
 
     def test_slam_repos_are_pinned_and_only_for_slam(self, monkeypatch):
         assert set(lineage.repos_for("onepass")) == {"vggt", "semantic-vggt-slam"}

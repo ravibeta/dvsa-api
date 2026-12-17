@@ -105,7 +105,7 @@ def top_point_per_cell(cell, height):
     return rev[first]
 
 
-def detailed_ortho(pointcloud_dir, plane_model, grid, resolution, ortho_res):
+def detailed_ortho(pointcloud_dir, plane_model, grid, resolution, ortho_res, max_points=0):
     """Orthomosaic of the dense points over the grid's floor extent, ``k`` px per grid cell.
 
     Row 0 is the top of the map (max v), as in ``occupancy_map.png``. Returns
@@ -127,7 +127,7 @@ def detailed_ortho(pointcloud_dir, plane_model, grid, resolution, ortho_res):
         y = rows - (pts @ v_axis - v0) / cell  # flip: row 0 = max v
         return x, y
 
-    points, colors = load_points(pointcloud_dir)
+    points, colors = load_points(pointcloud_dir, max_points)
     x, y = to_px(points)
     keep = (x >= 0) & (x < cols) & (y > 0) & (y <= rows)
     col = np.floor(x[keep]).astype(int)
@@ -157,6 +157,8 @@ def main():
     p.add_argument("--floor_tolerance", type=float, default=0.05, help="|height| counted as floor")
     p.add_argument("--obstacle_height", type=float, default=0.025, help="Height counted as an obstacle")
     p.add_argument("--alpha", type=float, default=0.45, help="Opacity of the occupancy overlay")
+    p.add_argument("--max_points", type=int, default=0,
+                   help="With --pointclouds: keep at most this many points, evenly across keyframes (0 = all)")
     p.add_argument("--pointclouds", default=None,
                    help="Directory of per-keyframe <frame>.npz (+ cameras.json) for a detailed orthomosaic_2d.png")
     p.add_argument("--ortho_res", type=int, default=600, help="Approximate pixels along the longest side")
@@ -224,7 +226,7 @@ def main():
     ortho_bgr = cv2.cvtColor(np.flipud(ortho), cv2.COLOR_RGB2BGR)
     detail = None
     if args.pointclouds:
-        detail = detailed_ortho(args.pointclouds, plane_model, g, resolution, args.ortho_res)
+        detail = detailed_ortho(args.pointclouds, plane_model, g, resolution, args.ortho_res, args.max_points)
     cv2.imwrite(os.path.join(exports, "orthomosaic_2d.png"),
                 ortho_bgr if detail is None else cv2.cvtColor(detail["image"], cv2.COLOR_RGB2BGR))
 

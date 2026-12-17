@@ -187,6 +187,9 @@ def _reconstruct_params(opts: Dict[str, Any]) -> Dict[str, Any]:
     return params
 
 
+# Points the occupancy and navigation stages load at most for the slam engine (one-pass loads ~6 M).
+SLAM_MAX_POINTS = 8_000_000
+
 # reconstruct_slam.py arguments: VGGT-SLAM's submap and retrieval defaults, the ORB/RANSAC loop
 # check, and the loop guards measured on video 1 (LINEAGE.md): loop factors 10x looser than
 # odometry, loops that disagree with the map by more than 50 dropped, height gate 1.5.
@@ -197,13 +200,16 @@ SLAM_DEFAULTS = {"submap_size": 16, "lc_thres": 0.95, "max_loops": 1, "min_inlie
 def plan(opts: Dict[str, Any], queries: List[str]) -> List[Dict[str, Any]]:
     """Ordered stage specs with fingerprints for these options and search terms."""
     vs = opts["voxel_size"]
+    # The slam engine keeps up to 400 keyframes (~38 M points); the stages that load every point
+    # sample them down. One-pass (60 keyframes, ~6 M) is unchanged, and so are its fingerprints.
+    cap = {"max_points": SLAM_MAX_POINTS} if opts["engine"] == "slam" else {}
     specs = [
         ("keyframes", {"fps": opts["fps"], "max_frames": opts["max_frames"]}, [],
          ["data/keyframes"]),
         # Survey-area corner frames (the /corners routine) from the source video; needs no GPU.
         ("corners", {"fps": 2.0, "width": 640}, [], []),
         ("reconstruct", _reconstruct_params(opts), ["keyframes"], ["data/pointclouds"]),
-        ("occupancy", {"grid_res": 600, "obstacle_height": 0.025, "trajectory": True, "north_up": True},
+        ("occupancy", {"grid_res": 600, "obstacle_height": 0.025, "trajectory": True, "north_up": True, **cap},
          ["reconstruct"],
          ["output/orthomosaic_approx.png", "output/orthomosaic_approx_trajectory.png", "output/occupancy_grid.png",
           "output/scene_aligned.ply", "output/occupancy.json"]),
@@ -212,7 +218,7 @@ def plan(opts: Dict[str, Any], queries: List[str]) -> List[Dict[str, Any]]:
          [FRAME_FEATURES_DIR]),
         ("fuse", {"voxel_size": vs}, ["reconstruct", "clip_features"], ["data/fused_semantic_pointcloud.npz"]),
         ("navigation", {"voxel_size": vs, "resolution": round(2.5 * vs, 6), "ortho_res": 600,
-                        "trajectory": True}, ["fuse", "reconstruct"], ["data/navigation"]),
+                        "trajectory": True, **cap}, ["fuse", "reconstruct"], ["data/navigation"]),
     ]
     for q in queries:
         slug = query_slug(q)
@@ -419,6 +425,10 @@ def orthomosaic_quality(manifest: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not pixels or len(pixels) < 4:
         return None
     crossings = path_crossings(pixels)
+    if (manifest.get("engine") or (manifest.get("params") or {}).get("engine")) == "slam":
+        # The pose graph keeps a SLAM path continuous, and its ~400 keyframes trace every pass of a
+        # back-and-forth survey, which really does cross itself: crossings do not mean fragments.
+        return {"crossings": crossings, "coherent": None, "reason": None}
     coherent = crossings < ORTHO_MAX_CROSSINGS
     reason = None if coherent else (f"The flight path crosses itself {crossings} times, so the top-down view "
                                     "from the 3D map is fragmented.")
@@ -495,7 +505,7 @@ def choose_orthomosaic(manifest: Dict[str, Any], urls: Dict[str, str], odm_url: 
         if vggt_url:
             return {**three_d, "rule": "only", "reason": (quality or {}).get("reason")}
         return None
-    if quality and not quality["coherent"]:
+    if quality and quality.get("coherent") is False:
         return {**stitched, "rule": "3d_poor", "replaced": True,
                 "reason": f"{quality['reason']} The stitched orthomosaic is shown instead."}
     agree = agreement() if agreement else None
@@ -642,7 +652,8 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
         prm = spec["params"]
         return script("occupancy_from_pointclouds.py",
                       ["--pointclouds", p("data", "pointclouds"), "--output", p("output"),
-                       "--grid_res", str(prm["grid_res"]), "--obstacle_height", str(prm["obstacle_height"])])
+                       "--grid_res", str(prm["grid_res"]), "--obstacle_height", str(prm["obstacle_height"]),
+                       *_cap_args(prm)])
 
     def _clip(spec):
         shutil.rmtree(p("data", "clip_features"), ignore_errors=True)
@@ -669,7 +680,8 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
                       ["--fused", p("data", "fused_semantic_pointcloud.npz"), "--output_dir", p("data", "navigation"),
                        "--voxel_size", str(spec["params"]["voxel_size"]),
                        "--resolution", str(spec["params"]["resolution"]),
-                       "--pointclouds", p("data", "pointclouds"), "--ortho_res", str(spec["params"]["ortho_res"])])
+                       "--pointclouds", p("data", "pointclouds"), "--ortho_res", str(spec["params"]["ortho_res"]),
+                       *_cap_args(spec["params"])])
 
     def _query(spec):
         prm = spec["params"]
@@ -679,6 +691,10 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
     return {"keyframes": _keyframes, "corners": _corners, "reconstruct": _reconstruct, "occupancy": _occupancy,
             "clip_features": _clip, "frame_features": _frame_features, "fuse": _fuse, "navigation": _navigation,
             "query": _query}
+
+
+def _cap_args(params: Dict[str, Any]) -> List[str]:
+    return ["--max_points", str(params["max_points"])] if params.get("max_points") else []
 
 
 def query_args(root: str, term: str, output_dir: str, voxel_size) -> List[str]:

@@ -44,13 +44,21 @@ import cv2
 import numpy as np
 
 
-def load_points(pointcloud_dir):
+def load_points(pointcloud_dir, max_points=0):
+    """All masked points and colours. With ``max_points``, every keyframe keeps every k-th point
+    so the total stays under the cap (the slam engine's 385 keyframes hold ~38 M points, which
+    the outlier filter cannot hold in 8 GB)."""
+    paths = sorted(glob.glob(os.path.join(pointcloud_dir, "*.npz")))
+    step = 1
+    if max_points:
+        total = sum(int(np.load(path)["mask"].sum()) for path in paths)
+        step = max(1, -(-total // int(max_points)))
     points, colors = [], []
-    for path in sorted(glob.glob(os.path.join(pointcloud_dir, "*.npz"))):
+    for path in paths:
         data = np.load(path)
         mask = data["mask"].astype(bool)
-        points.append(data["pointcloud"][mask].reshape(-1, 3))
-        colors.append(data["colors"][mask].reshape(-1, 3))
+        points.append(data["pointcloud"][mask].reshape(-1, 3)[::step])
+        colors.append(data["colors"][mask].reshape(-1, 3)[::step])
     if not points:
         raise FileNotFoundError(f"No .npz point clouds in {pointcloud_dir}")
     return np.concatenate(points).astype(np.float64), np.concatenate(colors).astype(np.uint8)
@@ -150,11 +158,13 @@ def main():
     p.add_argument("--grid_res", type=int, default=600, help="Pixels along the longest axis")
     p.add_argument("--obstacle_height", type=float, default=0.025,
                    help="Elevation / height-variance threshold in normalised scene units")
+    p.add_argument("--max_points", type=int, default=0,
+                   help="Keep at most this many points, evenly across keyframes (0 = all)")
     args = p.parse_args()
     os.makedirs(args.output, exist_ok=True)
     import open3d as o3d  # noqa: PLC0415 - heavy; keeps helpers importable without it
 
-    points, colors = load_points(args.pointclouds)
+    points, colors = load_points(args.pointclouds, args.max_points)
 
     # Clean outliers and align dominant ground plane to Z=0 using RANSAC
     pcd = o3d.geometry.PointCloud()
