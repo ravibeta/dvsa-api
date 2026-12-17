@@ -31,6 +31,8 @@ _EARTH_RADIUS_M = 6378137.0
 MAX_RELATIVE_ERROR = 0.08
 # A camera tilted less than this below the horizon sees distant ground near the top of its frames.
 OBLIQUE_PITCH_DEG = -60.0
+# Start times whose fit error is within this share of the best count as equally good.
+FLAT_TOLERANCE = 0.0005
 
 
 def flight_log_blob_name(account_id, video_pk) -> str:
@@ -77,30 +79,44 @@ def align(track: Dict[str, Any], centers: np.ndarray, times: np.ndarray,
     """Where the video starts in the flight: ``{"start_s", "rms_m", "relative"}`` or ``None``.
 
     ``centers`` are the SLAM camera centres at video times ``times`` (seconds). Every start time
-    is tried ``coarse_s`` apart, then ``fine_s`` apart around the best one.
+    is tried ``coarse_s`` apart, then ``fine_s`` apart around the best one. Near the answer the
+    error is often flat over about a second (video 3 of account 5: 9.74 m from 304.6 to 305.4 s),
+    yet the orthomosaic is not: 304.2 s gave 7 matching features with the 3D view, 304.6 s gave
+    31. So the middle of the flat stretch is returned, not its first point.
     """
     fixes = track["fixes"]
     t = np.array([f["t"] for f in fixes])
     enu = _local_enu(fixes, fixes[0]["lat"], fixes[0]["lon"])
     last = t[-1] - float(times[-1] - times[0])
 
-    def fit(start: float) -> Optional[Dict[str, float]]:
+    def fit(start: float) -> Optional[Tuple[float, float, float]]:
+        """``(start, rms, relative)``, unrounded so near-equal fits compare correctly."""
         g = np.stack([np.interp(start + times, t, enu[:, i]) for i in range(3)], 1)
         spread = math.sqrt(((g - g.mean(0)) ** 2).sum(1).mean())
         if spread < 20:  # hovering: no shape to fit
             return None
         rms = _similarity_error(centers, g)
-        return {"start_s": round(float(start), 2), "rms_m": round(rms, 2), "relative": round(rms / spread, 4)}
+        return float(start), rms, rms / spread
 
-    def best_of(starts) -> Optional[Dict[str, float]]:
-        fits = [f for f in map(fit, starts) if f]
-        return min(fits, key=lambda f: f["relative"]) if fits else None
+    def scan(starts):
+        return [f for f in map(fit, starts) if f]
 
-    coarse = best_of(np.arange(t[0], last + 1e-9, coarse_s))
-    if coarse is None:
+    coarse = scan(np.arange(t[0], last + 1e-9, coarse_s))
+    if not coarse:
         return None
-    lo, hi = max(t[0], coarse["start_s"] - coarse_s), min(last, coarse["start_s"] + coarse_s)
-    return best_of(np.arange(lo, hi + 1e-9, fine_s)) or coarse
+    best = min(coarse, key=lambda f: f[2])
+    lo, hi = max(t[0], best[0] - coarse_s), min(last, best[0] + coarse_s)
+    fine = scan(np.arange(lo, hi + 1e-9, fine_s)) or [best]
+    i = min(range(len(fine)), key=lambda k: fine[k][2])
+    limit = fine[i][2] * (1 + FLAT_TOLERANCE)
+    a = b = i
+    while a > 0 and fine[a - 1][2] <= limit:
+        a -= 1
+    while b < len(fine) - 1 and fine[b + 1][2] <= limit:
+        b += 1
+    start, rms, rel = fine[(a + b) // 2]
+    return {"start_s": round(start, 2), "rms_m": round(rms, 2), "relative": round(rel, 4),
+            "flat_from_s": round(fine[a][0], 2), "flat_to_s": round(fine[b][0], 2)}
 
 
 def position_at(track: Dict[str, Any], start_s: float) -> Callable[[float], Tuple[float, float, float]]:
