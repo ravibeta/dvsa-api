@@ -1,6 +1,8 @@
 # Third-party notices
 
-dvsa-api is licensed under the Apache License 2.0 (see `LICENSE`). This file lists third-party
+dvsa-api is licensed under the GNU General Public License, version 3 only (GPL-3.0-only; see
+`LICENSE`). Copyright 2026 Ravi Beta. Releases before this change were licensed under the Apache
+License 2.0, and copies obtained under those terms keep them. This file lists third-party
 code and models that dvsa-api **redistributes** (copies in this repository) or **downloads at run
 time** for optional features, with links to their origins. Run-time downloads are not part of this
 repository; whoever enables the feature accepts the upstream terms.
@@ -27,9 +29,24 @@ repository; whoever enables the feature accepts the upstream terms.
 - Shah, *Semantic VGGT-SLAM: Open-Vocabulary 3D Maps with Language-Guided Navigation*, 2026. <https://github.com/Nitai7846/semantic-vggt-slam>
 - Radford et al., *Learning Transferable Visual Models From Natural Language Supervision* (CLIP), ICML 2021. <https://github.com/openai/CLIP>
 
-### Planned (not included): engine `slam`
-- VGGT-SLAM 2.0 (MIT-SPARK, BSD-2): <https://github.com/MIT-SPARK/VGGT-SLAM>. Its VGGT fork <https://github.com/MIT-SPARK/VGGT_SPARK> is CC-BY-NC-4.0, so it will not be used.
-- SALAD loop closure (GPL-3.0): <https://github.com/serizba/salad>. Adopting it requires relicensing dvsa-api; that decision is tracked separately.
+### Engine `slam` (`DVSA_VGGT_ENGINE=slam`): downloaded at run time
+| Component | Origin | License | Notes |
+|---|---|---|---|
+| VGGT-SLAM 2.0 (`vggt_slam` package) | <https://github.com/MIT-SPARK/VGGT-SLAM> @ `35327ac28b7d193df9ccc39ba6346052bb6f1207` (`DVSA_VGGT_SLAM_REF`) | BSD-2-Clause | Imported from the downloaded checkout; `core/vggt_slam/scripts/reconstruct_slam.py` adapts its `main.py` loop and patches it at run time (see `LINEAGE.md`). |
+| SALAD loop closure (`salad` package) | <https://github.com/Dominic101/salad> @ `33ca9c0ca1e10cbb21efc0d6a5fcb6d45688e42d` (`DVSA_SALAD_REF`), a fork of <https://github.com/serizba/salad> | GPL-3.0 | Imported from the downloaded checkout. |
+| SALAD checkpoint `dino_salad.ckpt` | <https://github.com/serizba/salad/releases/tag/v1.0.0> | GPL-3.0 (released with the repository) | Downloaded into torch hub's checkpoint folder. |
+| DINOv2 ViT-B/14 code + weights | <https://github.com/facebookresearch/dinov2> | Apache-2.0 | Loaded by SALAD through `torch.hub`. |
+| GTSAM (`gtsam-develop`, SL(4) factors) | <https://github.com/borglab/gtsam> | BSD-3-Clause | pip dependency (`docker/vggt/Dockerfile`). |
+| PyTorch Lightning, PyTorch Metric Learning, termcolor | <https://github.com/Lightning-AI/pytorch-lightning>, <https://github.com/KevinMusgrave/pytorch-metric-learning>, <https://github.com/termcolor/termcolor> | Apache-2.0, MIT, MIT | pip dependencies (`requirements/vggt-slam.txt`). |
+
+Not used: MIT-SPARK's VGGT fork <https://github.com/MIT-SPARK/VGGT_SPARK> (CC-BY-NC-4.0) and the
+non-commercial `facebook/VGGT-1B` weights that VGGT-SLAM's setup installs; the engine runs on Meta's
+VGGT and `DVSA_VGGT_CHECKPOINT` instead. VGGT code and weights are never distributed with dvsa-api:
+the VGGT License's use restrictions (no military use, Acceptable Use Policy) apply to whoever
+downloads them, separately from dvsa-api's GPL-3.0 terms.
+
+Citations: Maggio et al., *VGGT-SLAM: Dense RGB SLAM Optimized on the SL(4) Manifold*, 2025;
+Izquierdo and Civera, *Optimal Transport Aggregation for Visual Place Recognition* (SALAD), CVPR 2024.
 
 ## Vehicle tracking (`/api/v1/videos/vehicles/`, optional)
 | Component | Origin | License |

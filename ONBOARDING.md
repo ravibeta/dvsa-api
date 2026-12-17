@@ -454,7 +454,7 @@ helm install dvsa ./charts/dvsa \
 
 ### Open Source
 - **Repository**: [github.com/ravibeta/dvsa-api](https://github.com/ravibeta/dvsa-api) (Python 97.8%) + [github.com/ravibeta/dvsa-ui](https://github.com/ravibeta/dvsa-ui) (TypeScript 78.2%)
-- **License**: Apache License 2.0 — see the project LICENSE file.
+- **License**: GNU GPL v3.0 only (GPL-3.0-only) — see the project LICENSE file. Releases before this change were Apache License 2.0.
 - **Contributing**: PR welcome. See CONTRIBUTING.md for setup & testing.
 
 ### Get Help
@@ -551,7 +551,7 @@ npm install && npm test
 
 ## ⭐ License
 
-DVSA is released under the **Apache License 2.0**. See the LICENSE file in the repository for full terms.
+DVSA is released under the **GNU General Public License v3.0 only (GPL-3.0-only)**. See the LICENSE file in the repository for full terms. Releases before this change were licensed under the Apache License 2.0, and copies obtained under those terms keep them. Third-party components are listed in THIRD_PARTY_NOTICES.md.
 
 ---
 

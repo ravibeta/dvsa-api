@@ -13,9 +13,13 @@ import hashlib
 import os
 from typing import Dict, List
 
-SCRIPTS_VERSION = "dvsa-5"
+SCRIPTS_VERSION = "dvsa-6"
 
 SEMANTIC_COMMIT = "d2367570d99bd2990da5215bb83e8cb1c312aff7"
+# The `slam` engine patches these at run time (reconstruct_slam.py), so they are pinned to the
+# commits it was tested with instead of following `main`.
+VGGT_SLAM_COMMIT = "35327ac28b7d193df9ccc39ba6346052bb6f1207"
+SALAD_COMMIT = "33ca9c0ca1e10cbb21efc0d6a5fcb6d45688e42d"
 
 REPOS: Dict[str, Dict[str, str]] = {
     "vggt": {
@@ -28,7 +32,27 @@ REPOS: Dict[str, Dict[str, str]] = {
         "ref_setting": "DVSA_SEMANTIC_VGGT_SLAM_REF",
         "license": "Apache-2.0",
     },
+    # Downloaded only when DVSA_VGGT_ENGINE=slam.
+    "vggt-slam": {
+        "url": "https://github.com/MIT-SPARK/VGGT-SLAM.git",
+        "ref_setting": "DVSA_VGGT_SLAM_REF",
+        "default_ref": VGGT_SLAM_COMMIT,
+        "engines": "slam",
+        "license": "BSD-2-Clause",
+    },
+    "salad": {
+        "url": "https://github.com/Dominic101/salad.git",
+        "ref_setting": "DVSA_SALAD_REF",
+        "default_ref": SALAD_COMMIT,
+        "engines": "slam",
+        "license": "GPL-3.0",
+    },
 }
+
+
+def repos_for(engine: str) -> Dict[str, Dict[str, str]]:
+    """The repositories a job with this engine downloads."""
+    return {n: r for n, r in REPOS.items() if "engines" not in r or engine in r["engines"].split(",")}
 
 # Scripts executed directly from the downloaded upstream checkout.
 UPSTREAM_SCRIPTS: Dict[str, Dict[str, str]] = {
@@ -51,6 +75,8 @@ VENDORED: Dict[str, List[Dict[str, str]]] = {
     ],
     # Derived from the owner's tested scripts (no public upstream to track):
     # reconstruct_onepass.py      <- export_vggt_to_semantic_slam.py
+    # reconstruct_slam.py         <- MIT-SPARK/VGGT-SLAM main.py driver loop (its package runs from
+    #                                the pinned download; changes are applied at run time)
     # occupancy_from_pointclouds.py <- video_to_occupancy.py
     # navigation_pipeline.py      <- export_2d_maps.py (also)
 }

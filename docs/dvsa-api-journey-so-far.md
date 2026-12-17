@@ -46,7 +46,9 @@ Then came VGGT, a transformer that takes a set of images and predicts camera pos
 
 Those points made the opening answer possible. CLIP features fused into the cloud let a text query find the overpass without the deleted search service. Inverting each camera's extrinsics with C = −Rᵀt drew the drone's flight path over the orthomosaic. The path was a back-and-forth survey, which suits loop closure in a future SLAM engine.
 
-That engine raised a licensing question. The reference implementation depends on a non-commercial fork and a GPL-3.0 place-recognition model. We kept the project under Apache-2.0 and planned around both: DINOv2 descriptors for loop candidates, verified geometrically with ORB and RANSAC. Its pose-graph library ships only Linux wheels, so we built a CUDA container for the whole API. The full suite passed inside it, 742 tests.
+That engine raised a licensing question. The reference implementation depends on a non-commercial fork and a GPL-3.0 place-recognition model. At first we planned around both while staying under Apache-2.0. Its pose-graph library ships only Linux wheels, so we built a CUDA container for the whole API. The full suite passed inside it, 742 tests.
+
+In the end we chose the place-recognition model and relicensed dvsa-api under GPL-3.0; earlier releases keep their Apache-2.0 terms. The non-commercial fork stayed out: the engine runs on Meta's VGGT with the commercial weights, and checks each loop with ORB and RANSAC. On the back-and-forth survey it cut 385 keyframes into 24 submaps in under four minutes. Without loop closure, the flight path crossed itself 27 times, against 88 for the one-pass map. Loop closure found 16 revisits, but the map came out smeared. Most loops were real places, but VGGT's pose for each pair was far from the map. Dropping loops that disagreed with the map kept 3 of them, and the smearing went away. The flight held one height, so a gate against pairs taken at different heights never fired. Loop closure works now, but it has not yet beaten the map without it.
 
 ## Closing the door
 

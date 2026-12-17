@@ -56,7 +56,11 @@ logger = logging.getLogger("apps.videos")
 
 QUEUED, RUNNING, COMPLETED, FAILED, NONE = "queued", "running", "completed", "failed", "none"
 MANIFEST = "vggt_slam.json"
-ENGINES = {"onepass": "reconstruct_onepass.py"}  # "slam" (VGGT-SLAM 2.0) is reserved for later
+# onepass: one VGGT pass over all keyframes. slam: VGGT-SLAM 2.0 submaps in a pose graph with
+# SALAD loop closure (needs requirements/vggt-slam.txt and gtsam-develop; see docker/vggt).
+ENGINES = {"onepass": "reconstruct_onepass.py", "slam": "reconstruct_slam.py"}
+# Imported only by the slam engine's subprocess.
+SLAM_MODULES = ("gtsam", "pytorch_lightning", "pytorch_metric_learning", "termcolor")
 CLIP_MODEL = "ViT-L/14"
 FRAME_FEATURES_DIR = "data/frame_features"
 FRAME_EMBEDDINGS = f"{FRAME_FEATURES_DIR}/frame_embeddings.npz"
@@ -102,11 +106,15 @@ def default_voxel_size() -> float:
 
 
 def options(voxel_size: Optional[float] = None) -> Dict[str, Any]:
+    eng = engine()
+    # One pass holds every keyframe in GPU memory at once (60 fit in 8 GiB); the slam engine
+    # holds one submap at a time, so it takes keyframes at the full rate for longer videos.
+    frames = _setting("DVSA_VGGT_SLAM_MAX_FRAMES", 400) if eng == "slam" else _setting("DVSA_VGGT_MAX_FRAMES", 60)
     return dict(
-        engine=engine(),
+        engine=eng,
         checkpoint=str(_setting("DVSA_VGGT_CHECKPOINT", "facebook/VGGT-1B-Commercial")),
         fps=float(_setting("DVSA_VGGT_FPS", 1.25)),
-        max_frames=int(_setting("DVSA_VGGT_MAX_FRAMES", 60)),
+        max_frames=int(frames),
         voxel_size=float(voxel_size if voxel_size is not None else default_voxel_size()),
         precision=str(_setting("DVSA_VGGT_PRECISION", "bf16")).strip().lower(),
     )
@@ -123,8 +131,25 @@ def unavailable_reason() -> Optional[str]:
     missing = runtime_missing()
     if missing:
         return f"{missing} is not installed (pip install -r requirements/vggt.txt)"
+    if engine() == "slam":
+        missing = _first_missing(SLAM_MODULES)
+        if missing:
+            return (f"{missing} is not installed (the slam engine runs in docker/vggt, or: pip install -r "
+                    "requirements/vggt-slam.txt and gtsam-develop)")
     if shutil.which("git") is None and not os.path.isdir(os.path.join(_home(), "vggt", ".git")):
         return "git is required to download the VGGT upstream repositories"
+    return None
+
+
+def _first_missing(modules) -> Optional[str]:
+    import importlib.util  # noqa: PLC0415
+
+    for name in modules:
+        try:
+            if importlib.util.find_spec(name) is None:
+                return name
+        except (ImportError, ValueError):
+            return name
     return None
 
 
@@ -154,18 +179,37 @@ def _fingerprint(name: str, params: Dict[str, Any], deps: List[str], fps: Dict[s
     return hashlib.sha256(body.encode()).hexdigest()[:16]
 
 
+def _reconstruct_params(opts: Dict[str, Any]) -> Dict[str, Any]:
+    params = {"engine": opts["engine"], "checkpoint": opts["checkpoint"], "conf_percentile": 35.0,
+              "precision": opts["precision"], "cameras": True}
+    if opts["engine"] == "slam":  # onepass parameters (and so stored fingerprints) are unchanged
+        params.update(SLAM_DEFAULTS)
+    return params
+
+
+# Points the occupancy and navigation stages load at most for the slam engine (one-pass loads ~6 M).
+SLAM_MAX_POINTS = 8_000_000
+
+# reconstruct_slam.py arguments: VGGT-SLAM's submap and retrieval defaults, the ORB/RANSAC loop
+# check, and the loop guards measured on video 1 (LINEAGE.md): loop factors 10x looser than
+# odometry, loops that disagree with the map by more than 50 dropped, height gate 1.5.
+SLAM_DEFAULTS = {"submap_size": 16, "lc_thres": 0.95, "max_loops": 1, "min_inliers": 40,
+                 "loop_sigma": 0.5, "loop_max_error": 50.0, "max_depth_ratio": 1.5}
+
+
 def plan(opts: Dict[str, Any], queries: List[str]) -> List[Dict[str, Any]]:
     """Ordered stage specs with fingerprints for these options and search terms."""
     vs = opts["voxel_size"]
+    # The slam engine keeps up to 400 keyframes (~38 M points); the stages that load every point
+    # sample them down. One-pass (60 keyframes, ~6 M) is unchanged, and so are its fingerprints.
+    cap = {"max_points": SLAM_MAX_POINTS} if opts["engine"] == "slam" else {}
     specs = [
         ("keyframes", {"fps": opts["fps"], "max_frames": opts["max_frames"]}, [],
          ["data/keyframes"]),
         # Survey-area corner frames (the /corners routine) from the source video; needs no GPU.
         ("corners", {"fps": 2.0, "width": 640}, [], []),
-        ("reconstruct", {"engine": opts["engine"], "checkpoint": opts["checkpoint"], "conf_percentile": 35.0,
-                         "precision": opts["precision"], "cameras": True},
-         ["keyframes"], ["data/pointclouds"]),
-        ("occupancy", {"grid_res": 600, "obstacle_height": 0.025, "trajectory": True, "north_up": True},
+        ("reconstruct", _reconstruct_params(opts), ["keyframes"], ["data/pointclouds"]),
+        ("occupancy", {"grid_res": 600, "obstacle_height": 0.025, "trajectory": True, "north_up": True, **cap},
          ["reconstruct"],
          ["output/orthomosaic_approx.png", "output/orthomosaic_approx_trajectory.png", "output/occupancy_grid.png",
           "output/scene_aligned.ply", "output/occupancy.json"]),
@@ -174,7 +218,7 @@ def plan(opts: Dict[str, Any], queries: List[str]) -> List[Dict[str, Any]]:
          [FRAME_FEATURES_DIR]),
         ("fuse", {"voxel_size": vs}, ["reconstruct", "clip_features"], ["data/fused_semantic_pointcloud.npz"]),
         ("navigation", {"voxel_size": vs, "resolution": round(2.5 * vs, 6), "ortho_res": 600,
-                        "trajectory": True}, ["fuse", "reconstruct"], ["data/navigation"]),
+                        "trajectory": True, **cap}, ["fuse", "reconstruct"], ["data/navigation"]),
     ]
     for q in queries:
         slug = query_slug(q)
@@ -381,6 +425,10 @@ def orthomosaic_quality(manifest: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not pixels or len(pixels) < 4:
         return None
     crossings = path_crossings(pixels)
+    if (manifest.get("engine") or (manifest.get("params") or {}).get("engine")) == "slam":
+        # The pose graph keeps a SLAM path continuous, and its ~400 keyframes trace every pass of a
+        # back-and-forth survey, which really does cross itself: crossings do not mean fragments.
+        return {"crossings": crossings, "coherent": None, "reason": None}
     coherent = crossings < ORTHO_MAX_CROSSINGS
     reason = None if coherent else (f"The flight path crosses itself {crossings} times, so the top-down view "
                                     "from the 3D map is fragmented.")
@@ -457,7 +505,7 @@ def choose_orthomosaic(manifest: Dict[str, Any], urls: Dict[str, str], odm_url: 
         if vggt_url:
             return {**three_d, "rule": "only", "reason": (quality or {}).get("reason")}
         return None
-    if quality and not quality["coherent"]:
+    if quality and quality.get("coherent") is False:
         return {**stitched, "rule": "3d_poor", "replaced": True,
                 "reason": f"{quality['reason']} The stitched orthomosaic is shown instead."}
     agree = agreement() if agreement else None
@@ -590,17 +638,22 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
     def _reconstruct(spec):
         shutil.rmtree(p("data", "pointclouds"), ignore_errors=True)
         prm = spec["params"]
-        return script(ENGINES[prm["engine"]],
-                      ["--keyframes", p("data", "keyframes"), "--pointclouds", p("data", "pointclouds"),
-                       "--checkpoint", prm["checkpoint"], "--conf_percentile", str(prm["conf_percentile"]),
-                       "--precision", prm["precision"]],
-                      [ctx["checkouts"]["vggt"]["path"]])
+        args = ["--keyframes", p("data", "keyframes"), "--pointclouds", p("data", "pointclouds"),
+                "--checkpoint", prm["checkpoint"], "--conf_percentile", str(prm["conf_percentile"]),
+                "--precision", prm["precision"]]
+        paths = [ctx["checkouts"]["vggt"]["path"]]
+        if prm["engine"] == "slam":
+            for key in SLAM_DEFAULTS:
+                args += [f"--{key}", str(prm[key])]
+            paths += [ctx["checkouts"]["vggt-slam"]["path"], ctx["checkouts"]["salad"]["path"]]
+        return script(ENGINES[prm["engine"]], args, paths)
 
     def _occupancy(spec):
         prm = spec["params"]
         return script("occupancy_from_pointclouds.py",
                       ["--pointclouds", p("data", "pointclouds"), "--output", p("output"),
-                       "--grid_res", str(prm["grid_res"]), "--obstacle_height", str(prm["obstacle_height"])])
+                       "--grid_res", str(prm["grid_res"]), "--obstacle_height", str(prm["obstacle_height"]),
+                       *_cap_args(prm)])
 
     def _clip(spec):
         shutil.rmtree(p("data", "clip_features"), ignore_errors=True)
@@ -627,7 +680,8 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
                       ["--fused", p("data", "fused_semantic_pointcloud.npz"), "--output_dir", p("data", "navigation"),
                        "--voxel_size", str(spec["params"]["voxel_size"]),
                        "--resolution", str(spec["params"]["resolution"]),
-                       "--pointclouds", p("data", "pointclouds"), "--ortho_res", str(spec["params"]["ortho_res"])])
+                       "--pointclouds", p("data", "pointclouds"), "--ortho_res", str(spec["params"]["ortho_res"]),
+                       *_cap_args(spec["params"])])
 
     def _query(spec):
         prm = spec["params"]
@@ -637,6 +691,10 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
     return {"keyframes": _keyframes, "corners": _corners, "reconstruct": _reconstruct, "occupancy": _occupancy,
             "clip_features": _clip, "frame_features": _frame_features, "fuse": _fuse, "navigation": _navigation,
             "query": _query}
+
+
+def _cap_args(params: Dict[str, Any]) -> List[str]:
+    return ["--max_points", str(params["max_points"])] if params.get("max_points") else []
 
 
 def query_args(root: str, term: str, output_dir: str, voxel_size) -> List[str]:
@@ -672,13 +730,13 @@ def _summary_file(work_dir: str, spec: Dict[str, Any]) -> Optional[Dict[str, Any
     return None
 
 
-def _checkouts() -> Dict[str, Dict[str, str]]:
+def _checkouts(engine_name: str = "onepass") -> Dict[str, Dict[str, str]]:
     from core.vggt_slam import lineage, upstream  # noqa: PLC0415
 
     hours = float(_setting("DVSA_VGGT_UPDATE_HOURS", 24))
     out = {}
-    for name, repo in lineage.REPOS.items():
-        ref = str(_setting(repo["ref_setting"], "main"))
+    for name, repo in lineage.repos_for(engine_name).items():
+        ref = str(_setting(repo["ref_setting"], repo.get("default_ref", "main")))
         out[name] = upstream.ensure_checkout(name, repo["url"], ref, _home(), hours)
     return out
 
@@ -722,7 +780,7 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
             manifest.setdefault("stages", {})
             manifest["params"] = {**opts, "queries": list(queries or [])}
 
-            checkouts = _checkouts()
+            checkouts = _checkouts(opts["engine"])
             manifest["upstream"] = {n: {k: c[k] for k in ("url", "ref", "commit")} for n, c in checkouts.items()}
             drift = lineage.drift({n: c["path"] for n, c in checkouts.items()})
             manifest["lineage"] = {"scripts_version": lineage.SCRIPTS_VERSION, "drift": drift}

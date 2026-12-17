@@ -1,6 +1,6 @@
 # dvsa-api with the GPU / VGGT stack (Linux, CUDA 12.8), for local development and for running
 # the /vggt-slam pipeline where a Windows host lacks Linux-only wheels (gtsam-develop, used by
-# the planned `slam` engine). Build from the repo root:
+# the `slam` engine). Build from the repo root:
 #
 #   docker compose -f docker-compose.vggt.yml build
 #
@@ -35,11 +35,20 @@ RUN pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.p
 COPY requirements/ /tmp/requirements/
 RUN pip install -r /tmp/requirements/vggt.txt && rm -rf /tmp/requirements
 
-# GTSAM with SL(4) factors (VGGT-SLAM 2.0's pose graph, for the planned `slam` engine). Linux wheels
+# GTSAM with SL(4) factors (VGGT-SLAM 2.0's pose graph, for the `slam` engine). Linux wheels
 # only. --no-deps: it declares pytest>=9 as a runtime dependency (clashes with base.txt's pin); its
 # only real dependency, numpy, is already installed. ">=...dev0" opts in to development releases.
 RUN pip install --no-deps "gtsam-develop>=4.3.2.dev0" \
     && python -c "import gtsam; gtsam.SL4; print('gtsam SL4 ok')"
+
+# The `slam` engine's extra modules (VGGT-SLAM + SALAD loop closure, both downloaded at run time).
+COPY requirements/vggt-slam.txt /tmp/vggt-slam.txt
+# The installed torch/torchvision are held as constraints: newer pytorch-metric-learning releases
+# would otherwise replace the cu128 build with a CUDA 13 torch that torchvision cannot load.
+RUN pip freeze | grep -E '^(torch|torchvision)==' > /tmp/torch-pins.txt \
+    && pip install -c /tmp/torch-pins.txt -r /tmp/vggt-slam.txt \
+    && rm /tmp/vggt-slam.txt /tmp/torch-pins.txt \
+    && python -c "import torch, torchvision.ops; print('torch', torch.__version__)"
 
 # Non-root user. ~/.cache is a volume in docker-compose.vggt.yml: Hugging Face weights, CLIP,
 # torch hub and the upstream checkouts (DVSA_VGGT_HOME) survive container rebuilds.
