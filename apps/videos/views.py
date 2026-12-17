@@ -446,11 +446,27 @@ class ChatAPIView(APIView):
             media = {}
             answer = env.ask(query_text, str(account_id),
                               video_id=str(video_id) if video_id else None, media=media)
-            return Response({"text": answer, "imageUrl": media.get("imageUrl"), "downloadUrl": None},
-                             status=status.HTTP_200_OK)
         except Exception as exc:  # noqa: BLE001
             logger.exception("chat failed")
             return Response({"error": str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        # Second pass: when the local Qwen VLM (the /baseline-test model) is up, it rewrites
+        # the answer to address the question itself, looking at the 3D-map image and the
+        # orthomosaic. Any failure keeps the answer above.
+        refined = None
+        try:
+            from core.azure import chat_refine
+
+            refined = chat_refine.refine(query_text, answer, account_id,
+                                         video_id=str(video_id) if video_id else None,
+                                         image_url=media.get("imageUrl"))
+        except Exception:  # noqa: BLE001
+            logger.exception("chat refine failed; keeping the original answer")
+        body = {"text": refined or answer, "imageUrl": media.get("imageUrl"), "downloadUrl": None,
+                "refinedBy": "qwen" if refined else "none"}
+        if refined:
+            body["draftText"] = answer
+        return Response(body, status=status.HTTP_200_OK)
 
 
 class BaselineTestAPIView(APIView):

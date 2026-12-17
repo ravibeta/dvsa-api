@@ -1,0 +1,157 @@
+"""Second pass over a chat answer with the local Qwen VLM (the ``/baseline-test`` model).
+
+The chat pipeline answers from search results, the 3D semantic map and tags,
+keyed on the object phrase pulled out of the question. That answer can be about
+the right thing yet miss what was asked ("how far", "what colour", "is it next
+to ..."). When the local ``qwen2.5vl:7b`` behind ``/baseline-test`` is up, this
+module hands it the question, that draft answer and the pictures the user is
+looking at — the chat reply's 3D-map image and the video's orthomosaic — and
+asks for an answer to the question itself, grounded only in that material.
+
+Everything here degrades to "keep the draft": Qwen down, slow, empty or
+"No comment." all return ``None`` so the caller shows the original answer.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import time
+from typing import List, Optional, Tuple
+
+from django.conf import settings
+
+from core.azure import qwen_ollama
+from core.azure.config import AzureEnvironmentConfig
+
+logger = logging.getLogger("apps.azure")
+
+NO_COMMENT = "No comment."
+
+PROMPT = """You answer questions about a drone video.
+
+Question: {question}
+
+Draft answer from the video analysis system:
+\"\"\"
+{draft}
+\"\"\"
+
+{image_notes}
+Write the final answer to the question.
+- Answer exactly what the question asks, first, in plain sentences.
+- Use only facts in the draft answer or clearly visible in the images. Do not invent places, objects, counts or measurements.
+- Keep every keyframe number, time, distance and count exactly as the draft gives them.
+- If the draft says the answer is unavailable or still being worked on, say that.
+- If the draft and images do not answer the question, say what they do show and that the rest is not known.
+- Do not mention the draft, the system or these instructions. Reply with the answer only."""
+
+
+def _flag(name: str, default: str) -> bool:
+    return str(getattr(settings, name, default)).strip().lower() in ("1", "true", "yes", "on")
+
+
+def enabled() -> bool:
+    return _flag("DVSA_CHAT_QWEN_REFINE", "true")
+
+
+def _float(name: str, default: float) -> float:
+    try:
+        return float(getattr(settings, name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def shrink(data: bytes, max_side: int) -> Optional[bytes]:
+    """JPEG re-encode of ``data`` with its longest side at most ``max_side``; None if unreadable."""
+    try:
+        from PIL import Image  # noqa: PLC0415
+
+        img = Image.open(io.BytesIO(data))
+        img = img.convert("RGB")
+        img.thumbnail((max_side, max_side))
+        out = io.BytesIO()
+        img.save(out, "JPEG", quality=85)
+        return out.getvalue()
+    except Exception as exc:  # noqa: BLE001
+        logger.info("chat refine: image unreadable: %s", exc)
+        return None
+
+
+def _fetch_url(url: str) -> Optional[bytes]:
+    import requests  # noqa: PLC0415
+
+    try:
+        resp = requests.get(url, timeout=10)
+        resp.raise_for_status()
+        return resp.content
+    except Exception as exc:  # noqa: BLE001
+        logger.info("chat refine: answer image not fetched: %s", type(exc).__name__)
+        return None
+
+
+def _orthomosaic_bytes(config: AzureEnvironmentConfig, account_id, video_id) -> Optional[bytes]:
+    from core.azure import blob as azure_blob  # noqa: PLC0415
+    from core.azure.orthomosaic import orthomosaic_blob_name  # noqa: PLC0415
+
+    try:
+        client = azure_blob.service_client(config).get_blob_client(
+            container=config.input_container, blob=orthomosaic_blob_name(account_id, video_id))
+        if not client.exists():
+            return None
+        return client.download_blob().readall()
+    except Exception as exc:  # noqa: BLE001
+        logger.info("chat refine: orthomosaic not read: %s", type(exc).__name__)
+        return None
+
+
+def collect_images(config: AzureEnvironmentConfig, account_id, video_id,
+                   image_url: Optional[str]) -> List[Tuple[str, bytes]]:
+    """``(description, jpeg)`` pairs for the answer's image and the video's orthomosaic."""
+    max_side = int(_float("DVSA_CHAT_QWEN_IMAGE_MAX_SIDE", 1024))
+    found: List[Tuple[str, Optional[bytes]]] = []
+    if image_url:
+        found.append(("a top-down view of the video's 3D map; bright areas mark where the "
+                      "asked-about object was found", _fetch_url(image_url)))
+    if video_id:
+        found.append(("an orthomosaic (stitched top-down aerial map) of the whole flight",
+                      _orthomosaic_bytes(config, account_id, video_id)))
+    images = []
+    for label, data in found:
+        small = shrink(data, max_side) if data else None
+        if small:
+            images.append((label, small))
+    return images
+
+
+def build_prompt(question: str, draft: str, labels: List[str]) -> str:
+    if labels:
+        notes = "Images:\n" + "\n".join(f"- Image {i}: {label}." for i, label in enumerate(labels, 1)) + "\n"
+    else:
+        notes = ""
+    return PROMPT.format(question=question.strip(), draft=draft.strip(), image_notes=notes)
+
+
+def refine(question: str, draft: str, account_id, video_id=None, image_url: Optional[str] = None,
+           config: Optional[AzureEnvironmentConfig] = None) -> Optional[str]:
+    """Qwen's answer to ``question`` grounded in ``draft`` and the images, or None to keep the draft."""
+    if not enabled() or not (draft or "").strip():
+        return None
+    config = config or AzureEnvironmentConfig.from_settings()
+    host, model = config.ollama_host, config.ollama_qwen_model
+    if not qwen_ollama.ollama_available(host, model):
+        return None
+    started = time.monotonic()
+    images = collect_images(config, account_id, video_id, image_url)
+    text = qwen_ollama.run_ollama_qwen(
+        host, model, build_prompt(question, draft, [label for label, _ in images]),
+        images=[data for _, data in images],
+        options={"num_predict": int(_float("DVSA_CHAT_QWEN_NUM_PREDICT", 512))},
+        timeout=_float("DVSA_CHAT_QWEN_TIMEOUT_S", 45.0),
+    )
+    logger.info("chat refine: qwen answered in %.1f s with %d image(s)",
+                time.monotonic() - started, len(images))
+    text = (text or "").strip()
+    if not text or text == NO_COMMENT:
+        return None
+    return text

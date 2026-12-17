@@ -82,12 +82,58 @@ def test_run_ollama_qwen_falls_back_when_chat_raises():
     ) == "No comment."
 
 
-def test_run_ollama_qwen_falls_back_when_runtime_missing():
-    # Default factory lazily imports ``ollama``; absence degrades quietly.
-    with patch.dict("sys.modules", {"ollama": None}):
+def test_run_ollama_qwen_falls_back_when_runtime_missing_and_server_down():
+    # Without the ``ollama`` package the REST client is used; a dead server degrades quietly.
+    with patch.dict("sys.modules", {"ollama": None}), \
+            patch("requests.post", side_effect=ConnectionError("refused")):
         assert qwen_ollama.run_ollama_qwen(
             "http://h", "qwen2.5vl:7b", "q"
         ) == "No comment."
+
+
+def test_rest_client_used_without_ollama_package():
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"message": {"content": " a pool next to the garage "}}
+
+    with patch.dict("sys.modules", {"ollama": None}), \
+            patch("requests.post", return_value=_Resp()) as post:
+        out = qwen_ollama.run_ollama_qwen(
+            "http://h:11434/", "qwen2.5vl:7b", "q", images=[b"img"],
+            options={"num_predict": 512}, timeout=45,
+        )
+    assert out == "a pool next to the garage"
+    url = post.call_args.args[0]
+    body = post.call_args.kwargs["json"]
+    assert url == "http://h:11434/api/chat"
+    assert body["stream"] is False
+    assert body["messages"][0]["images"] == ["aW1n"]  # base64 of b"img"
+    assert body["options"]["num_predict"] == 512
+    assert body["options"]["temperature"] == 0.0
+    assert post.call_args.kwargs["timeout"] == 45
+
+
+def test_ollama_available_checks_model_list():
+    class _Resp:
+        def __init__(self, models):
+            self.models = models
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"models": self.models}
+
+    with patch("requests.get", return_value=_Resp([{"name": "qwen2.5vl:7b"}])):
+        assert qwen_ollama.ollama_available("http://h", "qwen2.5vl:7b")
+    with patch("requests.get", return_value=_Resp([{"name": "llama3:8b"}])):
+        assert not qwen_ollama.ollama_available("http://h", "qwen2.5vl:7b")
+    with patch("requests.get", side_effect=ConnectionError("refused")):
+        assert not qwen_ollama.ollama_available("http://h", "qwen2.5vl:7b")
+    assert not qwen_ollama.ollama_available("", "qwen2.5vl:7b")
 
 
 # ----- endpoint: peer of chat/, returns only the raw Qwen answer -----------

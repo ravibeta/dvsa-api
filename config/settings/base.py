@@ -339,6 +339,13 @@ DVSA_QWEN_ONNX_MODEL_PATH = os.environ.get("DVSA_QWEN_ONNX_MODEL_PATH", "")
 # directly against the regular agentic chat endpoint. No Azure involved.
 DVSA_OLLAMA_HOST = os.environ.get("DVSA_OLLAMA_HOST", "http://localhost:8848")
 DVSA_OLLAMA_QWEN_MODEL = os.environ.get("DVSA_OLLAMA_QWEN_MODEL", "qwen2.5vl:7b")
+# Chat second pass (core/azure/chat_refine.py): when that Ollama model is up, it rewrites
+# each chat answer to address the question, looking at the answer's 3D-map image and the
+# video's orthomosaic. Any failure or timeout keeps the original answer.
+DVSA_CHAT_QWEN_REFINE = os.environ.get("DVSA_CHAT_QWEN_REFINE", "true")
+DVSA_CHAT_QWEN_TIMEOUT_S = os.environ.get("DVSA_CHAT_QWEN_TIMEOUT_S", "45")
+DVSA_CHAT_QWEN_NUM_PREDICT = os.environ.get("DVSA_CHAT_QWEN_NUM_PREDICT", "512")
+DVSA_CHAT_QWEN_IMAGE_MAX_SIDE = os.environ.get("DVSA_CHAT_QWEN_IMAGE_MAX_SIDE", "1024")
 
 # Sample object/scene image URIs used by object-in-scene search.
 SAMPLE_OBJECT_URI = os.environ.get("SAMPLE_OBJECT_URI", "")

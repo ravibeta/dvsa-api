@@ -31,12 +31,22 @@ services:
     # The socket belongs to root's group inside the container; the app user needs that group.
     group_add:
       - "0"
+    # Docker Desktop defines host.docker.internal already; this adds it on Linux.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     gpus: all
     shm_size: "2gb"
     environment:
       DVSA_VGGT_HOME: /home/app/.cache/dvsa-vggt
       DVSA_ORTHOMOSAIC_WORK_DIR: /odm-work
       DVSA_ORTHOMOSAIC_DOCKER_VOLUME: dvsa-odm-work
+      # Ollama (qwen2.5vl:7b) on the host serves /baseline-test and the chat second pass.
+      DVSA_OLLAMA_HOST: ${DVSA_OLLAMA_HOST:-http://host.docker.internal:11434}
+      DVSA_OLLAMA_QWEN_MODEL: ${DVSA_OLLAMA_QWEN_MODEL:-qwen2.5vl:7b}
+      DVSA_CHAT_QWEN_REFINE: ${DVSA_CHAT_QWEN_REFINE:-true}
+      DVSA_CHAT_QWEN_TIMEOUT_S: ${DVSA_CHAT_QWEN_TIMEOUT_S:-45}
+      DVSA_CHAT_QWEN_NUM_PREDICT: ${DVSA_CHAT_QWEN_NUM_PREDICT:-512}
+      DVSA_CHAT_QWEN_IMAGE_MAX_SIDE: ${DVSA_CHAT_QWEN_IMAGE_MAX_SIDE:-1024}
       # Pass-through (value taken from the launching shell):
       SECRET_KEY:
       JWT_SECRET_KEY:

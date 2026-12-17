@@ -38,5 +38,8 @@ SENTRY_DSN = None
 # Never start ODM jobs from VideoEntity signals during tests.
 DVSA_ORTHOMOSAIC_AUTO = "false"
 
+# Never call a real Ollama from the chat endpoint during tests (tests turn it on explicitly).
+DVSA_CHAT_QWEN_REFINE = "false"
+
 # WebSocket tests run against an in-process channel layer (no Redis).
 CHANNEL_LAYERS = {"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}}
