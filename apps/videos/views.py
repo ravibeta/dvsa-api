@@ -805,6 +805,14 @@ class OrthomosaicAPIView(APIView):
     otherwise ``202`` with the job state. Options: ``force`` regenerate even if it exists;
     ``wait`` run inline and return the finished result (``200``) or the failure (``500``/``503``).
 
+    ``flight_log`` (multipart file, optional): the drone's DJI flight record
+    (``DJIFlightRecord_*.txt``, format versions 6 to 12). It is stored with the video and the
+    orthomosaic is rebuilt with each frame's GPS position (and, for a forward-tilted camera,
+    masks that drop the distant part of each frame). This needs the video's ``/vggt-slam``
+    reconstruction with the ``slam`` engine, which places the video within the flight. Without
+    it, or when the record does not match the video, OpenDroneMap runs alone as before; the
+    state says which (``priors``: ``flight-record`` | ``none``, with ``priorsReason``).
+
     ``GET`` ``?account_id=&video_id=`` returns the state: ``none | queued | running |
     completed | failed`` (+ ``downloadUrl`` when completed, ``reason`` when failed). A failed
     job never affects the rest of the API.
@@ -835,6 +843,36 @@ class OrthomosaicAPIView(APIView):
                                               status=status.HTTP_404_NOT_FOUND)
         return entity, source_url, (entity.pk if entity else 0), None
 
+    MAX_FLIGHT_LOG_BYTES = 64 * 1024 * 1024
+
+    def _store_flight_log(self, account_id, video_pk, log_file):
+        """Validate and store an uploaded flight record; an error ``Response`` or ``None``."""
+        from core.azure import dji_flight_log  # noqa: PLC0415
+
+        from . import orthomosaic_priors  # noqa: PLC0415
+
+        if not video_pk:
+            return Response({"error": "flight_log needs a video_id"}, status=status.HTTP_400_BAD_REQUEST)
+        if log_file.size > self.MAX_FLIGHT_LOG_BYTES:
+            return Response({"error": "flight_log is larger than 64 MB"}, status=status.HTTP_400_BAD_REQUEST)
+        raw = log_file.read()
+        try:
+            fixes = len(dji_flight_log.track(raw)["fixes"])
+        except dji_flight_log.FlightLogError as exc:
+            return Response({"error": f"flight_log: {exc}"}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            from core.azure import blob as azure_blob  # noqa: PLC0415
+
+            config = AzureEnvironmentConfig.from_settings()
+            azure_blob.service_client(config).get_container_client(config.input_container).get_blob_client(
+                orthomosaic_priors.flight_log_blob_name(account_id, video_pk)).upload_blob(raw, overwrite=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("flight log upload for video %s failed: %s", video_pk, exc)
+            return Response({"error": "the flight record could not be stored"},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        logger.info("flight log for video %s stored (%d GPS fixes)", video_pk, fixes)
+        return None
+
     def put(self, request, pk=None, format=None):
         entity, source_url, video_pk, error = self._resolve(request.data)
         if error is not None:
@@ -842,10 +880,17 @@ class OrthomosaicAPIView(APIView):
         account_id = str(request.data.get("account_id"))
         from . import orthomosaic_jobs
 
+        force = _truthy(request.data.get("force"))
+        log_file = request.FILES.get("flight_log")
+        if log_file is not None:
+            error = self._store_flight_log(account_id, video_pk, log_file)
+            if error is not None:
+                return error
+            force = True  # new positions: rebuild
         try:
             result = orthomosaic_jobs.start_job(
                 account_id, video_pk, source_url,
-                force=_truthy(request.data.get("force")), wait=_truthy(request.data.get("wait")))
+                force=force, wait=_truthy(request.data.get("wait")))
         except Exception as exc:  # noqa: BLE001
             logger.exception("orthomosaic request failed")
             return Response({"error": str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)

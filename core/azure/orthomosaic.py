@@ -19,6 +19,7 @@ import io
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -192,13 +193,32 @@ def reconstruction_options(fast, concurrency, feature_quality, pc_quality, match
     return options
 
 
+def docker_mount(project):
+    """``(-v value, where the project's parent folder is inside the ODM container)``.
+
+    Normally the parent folder is bind-mounted at ``/datasets``. When the API itself runs in a
+    container (docker-compose.vggt.yml), the ODM container is a sibling started through the host's
+    Docker, which cannot see the API container's paths: the work folder is then a named volume
+    (``DVSA_ORTHOMOSAIC_DOCKER_VOLUME``, mounted in the API container at
+    ``DVSA_ORTHOMOSAIC_WORK_DIR``) and that volume is mounted instead.
+    """
+    parent=Path(project).parent
+    volume=os.environ.get('DVSA_ORTHOMOSAIC_DOCKER_VOLUME','').strip()
+    root=os.environ.get('DVSA_ORTHOMOSAIC_WORK_DIR','').strip()
+    if volume and root:
+        rel=parent.resolve().relative_to(Path(root).resolve()).as_posix()
+        return f'{volume}:/datasets','/datasets' if rel=='.' else f'/datasets/{rel}'
+    return f'{parent}:/datasets','/datasets'
+
+
 def odm_command(project, engine, options, rerun=False):
     project=Path(project)
-    args=['--project-path','/datasets' if engine['backend']=='docker' else str(project.parent),project.name,*options]
+    mount,inside=docker_mount(project)
+    args=['--project-path',inside if engine['backend']=='docker' else str(project.parent),project.name,*options]
     if rerun:
         args.append('--rerun-all')
     if engine['backend']=='docker':
-        return [engine['docker'],'run','--rm','--pull=never','-v',f'{project.parent}:/datasets',engine['image_id'],*args]
+        return [engine['docker'],'run','--rm','--pull=never','-v',mount,engine['image_id'],*args]
     return [engine['python'],engine['run_py'],*args]
 
 
@@ -278,12 +298,13 @@ subprocess.run(args,check=True,env=env)
 def renderer_command(project, model, tif, plan, engine, threads, code_dir='/code'):
     density=format(plan['pixels_per_model_unit'],'.17g')
     if engine['backend']=='docker':
-        mapped=lambda p:'/datasets/'+p.relative_to(project.parent).as_posix()
+        mount,inside=docker_mount(project)
+        mapped=lambda p:inside+'/'+p.relative_to(project.parent).as_posix()
         startup=('if [ -f "$1/scripts/pixi-shell-hook" ]; then source "$1/scripts/pixi-shell-hook"; fi; '
                  'if [ -f "$1/venv/bin/activate" ]; then source "$1/venv/bin/activate"; fi; '
                  'exec python3 -c "$2" "${@:3}"')
         return [engine['docker'],'run','--rm','--pull=never','--entrypoint','/bin/bash',
-                '-v',f'{project.parent}:/datasets',engine['image_id'],'-c',startup,
+                '-v',mount,engine['image_id'],'-c',startup,
                 'odm-render',code_dir,RENDER_CODE,code_dir,mapped(model),mapped(tif),density,str(threads)]
     return [engine['python'],'-c',RENDER_CODE,str(Path(engine['run_py']).parent),str(model),str(tif),density,str(threads)]
 
@@ -317,12 +338,31 @@ def validate_raster(tif, target):
                     warning='Unreferenced raster: no metric scale, absolute position or north guarantee')
 
 
+def write_masks(image_dir, names, keep_bottom):
+    """ODM image masks: white keeps a pixel. Keeps the bottom ``keep_bottom`` share of each frame,
+    dropping the distant, near-horizon ground an oblique camera sees at the top of its frames."""
+    import cv2
+    import numpy as np
+    for name in names:
+        h,w=cv2.imread(str(Path(image_dir)/name),cv2.IMREAD_REDUCED_GRAYSCALE_2).shape[:2]
+        h,w=h*2,w*2
+        mask=np.zeros((h,w),np.uint8);mask[int(round(h*(1-keep_bottom))):,:]=255
+        if not cv2.imwrite(str(Path(image_dir)/(Path(name).stem+'_mask.png')),mask):
+            raise RuntimeError(f'Cannot write mask for {name}')
+
+
 def reconstruct(frame_paths, project_dir='orthomosaic_work/project', *, long_edge=6000,
                 max_megapixels=64, backend='docker', odm_image='opendronemap/odm:latest',
                 odm_run=None, odm_python=None, concurrency=4, fast=False,
                 feature_quality='high', pc_quality='medium', matcher_order=12,
-                rerun=False, container_code_dir='/code'):
-    """Return a newly rendered, explicitly sized TIFF; output size is a render-only setting."""
+                rerun=False, container_code_dir='/code', geo_rows=None, mask_keep_bottom=None,
+                gps_accuracy=10.0):
+    """Return a newly rendered, explicitly sized TIFF; output size is a render-only setting.
+
+    ``geo_rows`` (``[(longitude, latitude, height)]``, one per frame) are written as ODM's
+    ``geo.txt`` camera positions with ``--gps-accuracy`` metres. ``mask_keep_bottom`` (0..1)
+    writes a ``<frame>_mask.png`` per frame that keeps only that bottom share of the frame.
+    """
     import rasterio  # noqa: F401  Fail before expensive reconstruction if export dependencies are absent.
     from PIL import Image
     import numpy
@@ -335,17 +375,30 @@ def reconstruct(frame_paths, project_dir='orthomosaic_work/project', *, long_edg
         raise FileNotFoundError('Input frame missing')
     project=Path(project_dir).expanduser().resolve()
     options=reconstruction_options(fast,concurrency,feature_quality,pc_quality,matcher_order)
+    if geo_rows is not None:
+        if len(geo_rows)!=len(paths):
+            raise ValueError('geo_rows needs one position per frame')
+        positive(gps_accuracy,'gps_accuracy')
+        options+=['--geo',f'{docker_mount(project)[1]}/{project.name}/geo.txt' if backend=='docker'
+                  else str(project/'geo.txt'),'--gps-accuracy',format(float(gps_accuracy),'g')]
+    if mask_keep_bottom is not None and not 0<mask_keep_bottom<=1:
+        raise ValueError('mask_keep_bottom must be in (0, 1]')
     engine=resolve_engine(backend,odm_image,odm_run,odm_python)
     # Executable location is not engine identity; image ID is immutable for Docker.
     identity={k:v for k,v in engine.items() if k!='docker'}
     rows=[dict(name=f'frame_{i:07d}.jpg',sha256=sha256(p)) for i,p in enumerate(paths)]
     spec=dict(version=VERSION,images=rows,engine=identity,options=options)
+    if geo_rows is not None:
+        spec['geo']=[[round(float(v),8) for v in r] for r in geo_rows]
+    if mask_keep_bottom is not None:
+        spec['mask_keep_bottom']=mask_keep_bottom
     manifest=project/'pipeline_manifest.json'
     if manifest.is_file():
         if load_json(manifest)!=spec:
             raise RuntimeError('Reconstruction inputs/settings/engine/version changed. Use a NEW --work-dir. Output size alone may change.')
         image_dir=project/'images'
-        if not image_dir.is_dir() or {p.name for p in image_dir.iterdir()}!={r['name'] for r in rows}:
+        if not image_dir.is_dir() or {p.name for p in image_dir.iterdir()
+                                      if not p.name.endswith('_mask.png')}!={r['name'] for r in rows}:
             raise RuntimeError('Staged image set modified; use a new --work-dir')
         if any(sha256(image_dir/r['name'])!=r['sha256'] for r in rows):
             raise RuntimeError('Staged frame bytes modified; use a new --work-dir')
@@ -354,6 +407,11 @@ def reconstruct(frame_paths, project_dir='orthomosaic_work/project', *, long_edg
             raise RuntimeError('Unmanaged/older project: use a NEW --work-dir; no automatic cache migration')
         (project/'images').mkdir(parents=True,exist_ok=True)
         for src,row in zip(paths,rows):shutil.copyfile(src,project/'images'/row['name'])
+        if mask_keep_bottom is not None:
+            write_masks(project/'images',[r['name'] for r in rows],mask_keep_bottom)
+        if geo_rows is not None:
+            (project/'geo.txt').write_text('EPSG:4326\n'+''.join(
+                f'{r["name"]} {g[0]:.8f} {g[1]:.8f} {g[2]:.2f}\n' for r,g in zip(rows,geo_rows)),encoding='utf-8')
         save_json(manifest,spec)
     model=project/'odm_texturing_25d'/'odm_textured_model_geo.obj'
     mesh_done=project/'mesh_success.json'
@@ -445,12 +503,17 @@ def build_orthomosaic(video_path, work_dir, *, long_edge=6000, max_megapixels=64
                       odm_image='opendronemap/odm:latest', odm_run=None, odm_python=None,
                       concurrency=4, fast=False, feature_quality='high', pc_quality='medium',
                       matcher_order=12, rerun=False, container_code_dir='/code',
-                      preview_max_size=None):
+                      preview_max_size=None, position_at=None, mask_keep_bottom=None,
+                      gps_accuracy=10.0):
     """Run the whole pipeline for one local video; return ``(jpeg_bytes, report)``.
 
     Equivalent to ``generate_orthomosaic.py <video> --work-dir <work_dir>`` followed by saving
     the preview as a 95-quality, 4:4:4 JPEG, but returns the bytes instead of writing a file.
     Raises :class:`OrthomosaicUnavailable` if the engine or ``rasterio`` is missing.
+
+    ``position_at`` (``video seconds -> (longitude, latitude, height)``) gives each extracted
+    frame a camera position for ODM; with it, or with ``mask_keep_bottom``, the ODM project is
+    kept apart (``project-geo-<hash>``) from a plain build's cache.
     """
     try:
         import rasterio  # noqa: F401
@@ -471,11 +534,22 @@ def build_orthomosaic(video_path, work_dir, *, long_edge=6000, max_megapixels=64
         raise OrthomosaicUnavailable(str(exc)) from exc
     frames = extract_frames(video_path, work / 'frames', interval, max_frame_size=max_frame_size,
                             min_sharpness=min_sharpness, start=start, end=end)
-    tif = reconstruct(frames, work / 'project', long_edge=long_edge, max_megapixels=max_megapixels,
+    geo_rows = None
+    if position_at is not None:
+        seconds = [row['seconds'] for row in load_json(work / 'frames' / 'frames_manifest.json')['frames']]
+        geo_rows = [position_at(t) for t in seconds]
+    project = work / 'project'
+    if geo_rows is not None or mask_keep_bottom is not None:
+        # Its own cache per set of positions and masks: a new flight record starts a fresh project.
+        key = json.dumps([geo_rows and [[round(v, 8) for v in r] for r in geo_rows], mask_keep_bottom,
+                          gps_accuracy], sort_keys=True)
+        project = work / f"project-geo-{hashlib.sha256(key.encode()).hexdigest()[:10]}"
+    tif = reconstruct(frames, project, long_edge=long_edge, max_megapixels=max_megapixels,
                       backend=backend, odm_image=odm_image, odm_run=odm_run, odm_python=odm_python,
                       concurrency=concurrency, fast=fast, feature_quality=feature_quality,
                       pc_quality=pc_quality, matcher_order=matcher_order, rerun=rerun,
-                      container_code_dir=container_code_dir)
+                      container_code_dir=container_code_dir, geo_rows=geo_rows,
+                      mask_keep_bottom=mask_keep_bottom, gps_accuracy=gps_accuracy)
     bgr = read_preview(tif, preview_max_size)
     import numpy as np
     from PIL import Image

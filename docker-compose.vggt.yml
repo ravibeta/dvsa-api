@@ -7,6 +7,11 @@
 # (db.sqlite3) and settings module as a local run, through the bind-mounted working tree, so do
 # not run the Windows API and this container at the same time.
 #
+# /orthomosaic/ runs OpenDroneMap (opendronemap/odm, pulled on the host) as a sibling container
+# through the host's Docker socket. Its project files live in the named volume dvsa-odm-work, which
+# both containers mount. The socket gives this container control of the host's Docker: keep it to
+# local development.
+#
 # Secrets: variables below are listed by NAME only. Compose copies each value from the shell that
 # runs it (unset names stay unset), so nothing secret is written to this file or the image.
 services:
@@ -21,10 +26,17 @@ services:
     volumes:
       - .:/app
       - dvsa-cache:/home/app/.cache
+      - dvsa-odm-work:/odm-work
+      - /var/run/docker.sock:/var/run/docker.sock
+    # The socket belongs to root's group inside the container; the app user needs that group.
+    group_add:
+      - "0"
     gpus: all
     shm_size: "2gb"
     environment:
       DVSA_VGGT_HOME: /home/app/.cache/dvsa-vggt
+      DVSA_ORTHOMOSAIC_WORK_DIR: /odm-work
+      DVSA_ORTHOMOSAIC_DOCKER_VOLUME: dvsa-odm-work
       # Pass-through (value taken from the launching shell):
       SECRET_KEY:
       JWT_SECRET_KEY:
@@ -117,8 +129,14 @@ services:
       DVSA_QWEN_MODEL:
       DVSA_ORTHOMOSAIC_AUTO:
       DVSA_ORTHOMOSAIC_BACKEND:
+      DVSA_ORTHOMOSAIC_IMAGE:
+      DVSA_ORTHOMOSAIC_CONCURRENCY:
+      DVSA_ORTHOMOSAIC_GPS_ACCURACY_M:
+      DVSA_ORTHOMOSAIC_MASK_KEEP_BOTTOM:
       DVSA_STORAGE_EVENT_TOKEN:
       DVSA_WEBHOOK_ALLOW_INSECURE_LOCALHOST:
 
 volumes:
   dvsa-cache:
+  dvsa-odm-work:
+    name: dvsa-odm-work

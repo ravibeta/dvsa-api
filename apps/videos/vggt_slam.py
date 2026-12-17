@@ -1178,13 +1178,15 @@ def _submit_search(config, account_id, video_pk, manifest, opts, spec, term) -> 
 
 
 def search(account_id, video_pk, terms: List[str], *, timeout_s: Optional[float] = None,
-           config: Optional[AzureEnvironmentConfig] = None) -> Dict[str, Dict[str, Any]]:
+           config: Optional[AzureEnvironmentConfig] = None,
+           keyframe: Optional[int] = None) -> Dict[str, Dict[str, Any]]:
     """Text search over a video's 3D semantic map. Never raises.
 
     Returns ``{term: {"state": completed | running | unavailable | failed, ...}}``. ``completed``
     carries ranked keyframe matches with times (``matches``), counts, the centroid and a fresh
     ``heatmap_url`` for the best frame. ``running`` means the search continues in the background
-    and its result will be stored; ask again later.
+    and its result will be stored; ask again later. ``keyframe`` (a number the question names)
+    adds ``keyframe``: that frame's time and own tags, and whether it is among the best matches.
     """
     out: Dict[str, Dict[str, Any]] = {}
     try:
@@ -1226,6 +1228,10 @@ def search(account_id, video_pk, terms: List[str], *, timeout_s: Optional[float]
     if frame_tags:
         for term, res in out.items():
             res["tag_matches"] = tag_matches(term, frame_tags, manifest)
+            res["tag_frames"] = len(frame_tags.get("frames") or [])
+    if keyframe is not None and manifest:
+        for res in out.values():
+            res["keyframe"] = keyframe_info(keyframe, frame_tags, manifest, res)
     for res in out.values():
         if res.get("state") == COMPLETED and res.get("matches"):
             try:
@@ -1238,10 +1244,70 @@ def search(account_id, video_pk, terms: List[str], *, timeout_s: Optional[float]
     return out
 
 
+def keyframe_info(number: int, frame_tags: Optional[Dict[str, Any]], manifest: Dict[str, Any],
+                  res: Dict[str, Any]) -> Dict[str, Any]:
+    """What is known about keyframe ``number``: whether it exists, its time, its own top tags, and
+    its place among the 3D map's matches for the search term."""
+    kf = ((manifest.get("stages") or {}).get("keyframes") or {}).get("summary") or {}
+    frames = kf.get("frames")
+    name = f"frame_{number:04d}"
+    exists = 1 <= number <= int(frames) if frames else number >= 1  # older manifests: count unknown
+    info: Dict[str, Any] = {"number": number, "frame": name, "exists": exists, "frames": frames}
+    if not info["exists"]:
+        return info
+    info["t"] = _frame_time(name, kf.get("interval_s"))
+    entry = next((e for e in (frame_tags or {}).get("frames") or [] if e.get("frame") == name), None)
+    info["tags"] = [t.get("tag") for t in (entry or {}).get("tags") or []][:3]
+    for key, field in (("match_rank", "matches"), ("frame_rank", "frame_matches")):
+        ranked = [m.get("frame") for m in res.get(field) or []]
+        info[key] = ranked.index(name) + 1 if name in ranked else None
+    return info
+
+
+def _keyframe_sentence(term: str, info: Optional[Dict[str, Any]]) -> Optional[str]:
+    if not info:
+        return None
+    n = info["number"]
+    if not info.get("exists"):
+        total = info.get("frames")
+        return (f"This video has no keyframe {n}" + (f" (it has {total})" if total else "") + ".")
+    text = f"Keyframe {n} is at about {info['t']:g} s into the flight" if info.get("t") is not None \
+        else f"Keyframe {n}"
+    if info.get("tags"):
+        text += f"; its own tags are {', '.join(_clean_tag(t) for t in info['tags'])}"
+    text += ". "
+    if info.get("match_rank"):
+        text += f"It is the {_ordinal(info['match_rank'])} 3D map match for “{term}”."
+    elif info.get("frame_rank"):
+        text += f"It is the {_ordinal(info['frame_rank'])} whole-frame match for “{term}”."
+    else:
+        text += f"It is not among the best matches for “{term}”."
+    return text
+
+
+def _clean_tag(tag: str) -> str:
+    return re.sub(r"^an? aerial photo of (an? )?", "", tag or "").strip()
+
+
+def _ordinal(n: int) -> str:
+    """'best', 'second-best', 'third-best', '4th-best'."""
+    return "best" if n == 1 else {2: "second", 3: "third"}.get(n, f"{n}th") + "-best"
+
+
 def format_search_answer(term: str, res: Dict[str, Any]) -> Optional[str]:
     """Plain-language answer for one search result, in flight time (no metric scale), or ``None``."""
+    text = _format_search_answer(term, res)
+    note = _keyframe_sentence(term, res.get("keyframe"))
+    if text and note and res.get("state") == COMPLETED:
+        return f"{note} {text}"
+    if note and not text:
+        return note
+    return f"{text} {note}" if text and note else text
+
+
+def _format_search_answer(term: str, res: Dict[str, Any]) -> Optional[str]:
     state = res.get("state")
-    tags = _tag_sentence(res.get("tag_matches"))
+    tags = _tag_sentence(res.get("tag_matches"), res.get("tag_frames"))
     if state == RUNNING:
         return (f"A 3D map search for “{term}” has started for this video; ask again in about a "
                 f"minute to get where it appears." + (f" Meanwhile, {tags}" if tags else ""))
@@ -1264,17 +1330,31 @@ def format_search_answer(term: str, res: Dict[str, Any]) -> Optional[str]:
         text += f"Its first strong appearance is about {first['t']:g} s from the start. "
     if res.get("selected_points"):
         text += f"It matched {res['selected_points']} points of the reconstructed scene. "
-    if tags:
+    if tags and not _tags_too_common(res.get("tag_matches"), res.get("tag_frames")):
         text += tags[0].upper() + tags[1:] + " "
     text += ("Distances in metres need drone telemetry, so the position is given in flight time.")
     return text
 
 
-def _tag_sentence(tag_hits: Optional[List[Dict[str, Any]]]) -> Optional[str]:
+# A tag found in more than this share of the keyframes does not single out a place (counted only
+# from 30 keyframes up: in a short video one tagged frame is already a large share).
+_TAG_COMMON_SHARE = 1 / 3
+_TAG_COMMON_MIN_FRAMES = 30
+
+
+def _tags_too_common(tag_hits: Optional[List[Dict[str, Any]]], total: Optional[int]) -> bool:
+    return (bool(total) and total >= _TAG_COMMON_MIN_FRAMES
+            and len(tag_hits or []) > _TAG_COMMON_SHARE * total)
+
+
+def _tag_sentence(tag_hits: Optional[List[Dict[str, Any]]], total: Optional[int] = None) -> Optional[str]:
     """``the frame tags show “parking garage” in keyframe 12 (≈8.8 s) …`` or ``None``."""
     hits = [m for m in tag_hits or [] if m.get("t") is not None]
     if not hits:
         return None
+    if _tags_too_common(hits, total):
+        return (f"the frame tags list “{hits[0]['tag']}” in {len(hits)} of {total} keyframes, too many to "
+                "single out where it is.")
     shown = ", ".join(f"{_frame_label(m)} (≈{m['t']:g} s)" for m in sorted(hits[:3], key=lambda m: m["t"]))
     more = f", {len(hits)} keyframes in all" if len(hits) > 3 else ""
     return f"the frame tags show “{hits[0]['tag']}” in {shown}{more}."

@@ -79,6 +79,23 @@ _PHRASE_CONNECTORS = {"with", "on"}
 _COUNT_END = re.compile(
     r"\s(?:are|is|were|was|do|does|did|can|could|appear|appears|encountered|visible|seen|there|in|at)\s")
 _PHRASE_MAX_WORDS = 6
+# "keyframe 117", "frame #12", "key frame no. 3": a keyframe the question points at. It is not part
+# of the object's name.
+_KEYFRAME_REF = re.compile(r"\b(?:key\s*)?frames?\s*(?:no\.?\s*|number\s*|#\s*)?(\d+)\b")
+# A bare term ("parking garage") is the object unless it asks for something else.
+_BARE_TERM_MAX_WORDS = 4
+_NOT_AN_OBJECT = {"summarise", "summarize", "summary", "describe", "overview", "analyse", "analyze",
+                  "explain", "tell", "list", "hello", "hi", "thanks", "help"}
+_SCENE_STILL_RUNNING_MESSAGE = (
+    "The 3D map search for this question is still running; ask again in about a minute to get "
+    "where it appears in the flight."
+)
+
+
+def keyframe_reference(query_text: str) -> Optional[int]:
+    """The keyframe number a question names ("show me the parking garage keyframe 117"), or ``None``."""
+    m = _KEYFRAME_REF.search((query_text or "").lower())
+    return int(m.group(1)) if m else None
 
 
 def search_service_up(config) -> bool:
@@ -126,15 +143,21 @@ def _heuristic_phrase(query_text: str) -> Optional[str]:
     where another place starts ("... across the railway track"), and takes the counted object of
     "how many ..." questions.
     """
-    text = " ".join(re.sub(r"[^a-z0-9\s'-]", " ", (query_text or "").lower()).split())
+    text = _KEYFRAME_REF.sub(" ", (query_text or "").lower())
+    text = " ".join(re.sub(r"[^a-z0-9\s'-]", " ", text).split())
     count = re.search(r"\bhow many\s+(.+)", text)
     if count:
         head = _COUNT_END.split(" " + count.group(1) + " ")[0]
     else:
-        m = re.search(r"\b(?:is|are|was|were|find|see|show|locate|of)\s+(?:the|a|an|any)\s+(.+)", text)
-        if not m:
+        m = re.search(r"\b(?:is|are|was|were|find|see|show|locate|of)\s+(?:(?:me|us)\s+)?(?:the|a|an|any)\s+(.+)",
+                      text)
+        if m:
+            head = _PHRASE_BOUNDARY.split(" " + m.group(1) + " ")[0]
+        elif (text and len(text.split()) <= _BARE_TERM_MAX_WORDS and "?" not in (query_text or "")
+              and not _NOT_AN_OBJECT.intersection(text.split())):
+            head = text  # a bare term: "parking garage", "show me parking garage"
+        else:
             return None  # no named object ("summarise the video")
-        head = _PHRASE_BOUNDARY.split(" " + m.group(1) + " ")[0]
     words = [w for w in head.split() if w in _PHRASE_CONNECTORS or w not in _PHRASE_STOPWORDS]
     words = words[:_PHRASE_MAX_WORDS]
     while words and words[-1] in _PHRASE_CONNECTORS:
@@ -982,7 +1005,8 @@ class FoundryAgents:
         if not phrase:
             return None
         remaining = None if deadline is None else max(0.0, deadline - time.monotonic() - 1.0)
-        res = vggt_slam.search(str(account_id), int(video_id), [phrase], timeout_s=remaining)[phrase]
+        res = vggt_slam.search(str(account_id), int(video_id), [phrase], timeout_s=remaining,
+                               keyframe=keyframe_reference(query_text))[phrase]
         text = vggt_slam.format_search_answer(phrase, res)
         if not text:
             logger.info("3D map search for %r unavailable: %s", phrase, res.get("reason"))
@@ -1028,7 +1052,8 @@ class FoundryAgents:
             return future.result(timeout=max(0.0, deadline - time.monotonic()))
         except concurrent.futures.TimeoutError:
             logger.warning("synthesize_from_chat_agent: 3D map search still running at the deadline")
-            return None
+            # It keeps running and stores its result; say so instead of answering something else.
+            return {"text": _SCENE_STILL_RUNNING_MESSAGE, "image_url": None, "state": "running", "term": None}
         except Exception as exc:  # noqa: BLE001
             logger.warning("run_scene_map_agent failed: %s", exc)
             return None

@@ -33,9 +33,24 @@ from core.azure.agents import FoundryAgents, extract_search_phrase, search_servi
     ("How far away from the start is a building with circular roof structure?",
      "building with circular roof structure"),
     ("How big is the triangular parking garage?", "triangular parking garage"),
+    # "show me the ...", a named keyframe, and bare terms (live test on video 1, 2026-12-17)
+    ("show me the parking garage keyframe 117", "parking garage"),
+    ("show me the parking garage", "parking garage"),
+    ("Find me a red car in frame #12", "red car"),
+    ("parking garage", "parking garage"),
+    ("show me parking garage", "parking garage"),
+    ("summarise the video", None),
+    ("what is in keyframe 12?", None),
 ])
 def test_heuristic_phrase(question, phrase):
     assert agents_mod._heuristic_phrase(question) == phrase
+
+
+@pytest.mark.parametrize("question,number", [
+    ("show me the parking garage keyframe 117", 117), ("what is in key frame no. 3?", 3),
+    ("frame #12 please", 12), ("where is the parking garage?", None)])
+def test_keyframe_reference(question, number):
+    assert agents_mod.keyframe_reference(question) == number
 
 
 def test_phrase_uses_azure_openai_when_available():
@@ -349,6 +364,40 @@ def test_tag_matches_come_back_even_when_the_3d_search_cannot_run(store, monkeyp
     assert out["state"] == "unavailable" and [m["frame"] for m in out["tag_matches"]] == ["frame_0012"]
     assert vggt_slam.format_search_answer("parking garages", out) == (
         "In this video's keyframes, the frame tags show “parking garage” in keyframe 12 (≈8.8 s).")
+
+
+def test_named_keyframe_is_described_with_the_answer(store):
+    _with_frame_features(store)
+    out = vggt_slam.search("5", 2, ["triangular parking garage"], config=store.config,
+                           keyframe=12)["triangular parking garage"]
+    assert out["keyframe"]["t"] == 8.8 and out["keyframe"]["tags"][0] == "rooftop"
+    text = vggt_slam.format_search_answer("triangular parking garage", out)
+    assert text.startswith("Keyframe 12 is at about 8.8 s into the flight; its own tags are rooftop")
+    assert "It is the best whole-frame match for “triangular parking garage”." in text
+
+
+def test_keyframe_beyond_the_video_is_reported():
+    info = {"number": 500, "frame": "frame_0500", "exists": False, "frames": 385}
+    assert vggt_slam._keyframe_sentence("parking garage", info) == "This video has no keyframe 500 (it has 385)."
+
+
+def test_tag_found_in_most_keyframes_is_not_offered_as_a_location():
+    hits = [{"frame": f"frame_{i:04d}", "tag": "parking garage", "t": i * 0.8} for i in range(1, 349)]
+    text = vggt_slam._tag_sentence(hits, 385)
+    assert "in 348 of 385 keyframes, too many to single out where it is" in text
+    assert "348 of 385" not in vggt_slam._tag_sentence(hits[:3], 385)
+    res = {"state": "completed", "duration_s": 307.0, "tag_matches": hits, "tag_frames": 385,
+           "matches": [{"frame": "frame_0020", "t": 15.2}]}
+    assert "frame tags" not in vggt_slam.format_search_answer("parking garage", res)
+    assert "keyframe 20 (≈15.2 s" in vggt_slam.format_search_answer("parking garage", res)
+
+
+def test_scene_search_still_running_at_the_deadline_says_ask_again():
+    import concurrent.futures
+
+    fut = concurrent.futures.Future()  # never finishes
+    out = FoundryAgents._collect_scene(fut, deadline=0.0)
+    assert out["state"] == "running" and "ask again in about a minute" in out["text"]
 
 
 def test_frame_features_make_earlier_results_rerun_once_to_add_frame_matches(store):
