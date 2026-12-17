@@ -124,6 +124,19 @@ def test_align_finds_where_the_video_starts_in_the_flight():
     assert abs(fit["start_s"] - 70.0) <= 0.4 and fit["relative"] < 0.02
 
 
+def test_align_returns_the_middle_of_a_flat_stretch_not_its_first_point():
+    # A straight, steady leg: every start along it fits equally well. The old code compared
+    # rounded errors and returned the earliest tie (video 3: 304.2 s, 7 matches, not 304.6 s, 31).
+    k = 6378137.0
+    pts = [(t, LAT0, LON0 + math.degrees(5.0 * t / (k * math.cos(math.radians(LAT0)))), 77.0)
+           for t in np.arange(0.0, 120.0, 0.5)]
+    track = djilog.track(_flight_record(pts))
+    times = np.arange(0, 30, 0.8)
+    fit = priors_mod.align(track, _slam_view(track, 40.0, times), times)
+    assert fit["flat_to_s"] - fit["flat_from_s"] >= 1.0
+    assert fit["start_s"] == pytest.approx((fit["flat_from_s"] + fit["flat_to_s"]) / 2, abs=0.11)
+
+
 def test_position_at_interpolates_by_video_time():
     track = djilog.track(_flight_record(_points()))
     lon, lat, h = priors_mod.position_at(track, 70.0)(5.0)
