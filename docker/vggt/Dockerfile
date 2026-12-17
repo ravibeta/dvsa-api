@@ -50,11 +50,18 @@ RUN pip freeze | grep -E '^(torch|torchvision)==' > /tmp/torch-pins.txt \
     && rm /tmp/vggt-slam.txt /tmp/torch-pins.txt \
     && python -c "import torch, torchvision.ops; print('torch', torch.__version__)"
 
+# Docker CLI only (no daemon), for /orthomosaic/: OpenDroneMap runs as a sibling container through
+# the host's Docker socket (mounted by docker-compose.vggt.yml). Docker's static binary release.
+ARG DOCKER_CLI_VERSION=27.5.1
+RUN python -c "import urllib.request; urllib.request.urlretrieve('https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_CLI_VERSION}.tgz', '/tmp/docker.tgz')" \
+    && tar -xzf /tmp/docker.tgz -C /usr/local/bin --strip-components=1 docker/docker \
+    && rm /tmp/docker.tgz && docker --version
+
 # Non-root user. ~/.cache is a volume in docker-compose.vggt.yml: Hugging Face weights, CLIP,
 # torch hub and the upstream checkouts (DVSA_VGGT_HOME) survive container rebuilds.
 RUN useradd -m -u 1001 -s /bin/bash app \
-    && mkdir -p /home/app/.cache/dvsa-vggt /app \
-    && chown -R app:app /home/app /app
+    && mkdir -p /home/app/.cache/dvsa-vggt /app /odm-work \
+    && chown -R app:app /home/app /app /odm-work
 ENV DVSA_VGGT_HOME=/home/app/.cache/dvsa-vggt
 
 WORKDIR /app

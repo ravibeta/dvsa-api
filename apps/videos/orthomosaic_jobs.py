@@ -105,6 +105,10 @@ def status(account_id, video_pk, config: Optional[AzureEnvironmentConfig] = None
         logger.info("orthomosaic status lookup failed: %s", exc)
         url = None
     if url and state["state"] not in (QUEUED, RUNNING):
+        if state["state"] == FAILED:
+            # An earlier image exists; the latest attempt failed. Say so apart from the result.
+            state["lastAttempt"] = {k: state.pop(k) for k in ("reason", "unavailable") if k in state}
+            state["lastAttempt"]["state"] = FAILED
         state["state"] = COMPLETED
     if url:
         state["downloadUrl"] = url
@@ -117,6 +121,33 @@ def _semaphore() -> threading.BoundedSemaphore:
         if _slots is None:
             _slots = threading.BoundedSemaphore(max(1, int(getattr(settings, "DVSA_ORTHOMOSAIC_MAX_JOBS", 1))))
         return _slots
+
+
+def _build(account_id, video_pk, video_path, work_dir, opts, config):
+    """Build with camera priors from the video's flight record when they can be used, else with
+    OpenDroneMap alone. A failed build with priors is retried once without them.
+
+    Returns ``(jpeg, report, used)``; ``used`` is ``{"priors": "flight-record" | "none", ...}``.
+    """
+    from apps.videos import orthomosaic_priors  # noqa: PLC0415
+    from core.azure import orthomosaic as ortho  # noqa: PLC0415
+
+    found, reason = orthomosaic_priors.priors(account_id, video_pk, config)
+    if found:
+        info = {k: v for k, v in found.items() if k != "position_at"}
+        try:
+            jpeg, report = ortho.build_orthomosaic(
+                video_path, work_dir, **opts, position_at=found["position_at"],
+                mask_keep_bottom=found["mask_keep_bottom"], gps_accuracy=found["gps_accuracy_m"])
+            return jpeg, report, {"priors": "flight-record", "priorsInfo": info}
+        except Exception as exc:  # noqa: BLE001 - fall back to the plain build
+            if type(exc).__name__ == "OrthomosaicUnavailable":
+                raise
+            logger.warning("orthomosaic for video %s with flight-record priors failed, retrying "
+                           "without them: %s", video_pk, exc)
+            reason = f"the build with flight-record positions failed ({str(exc)[:200]})"
+    jpeg, report = ortho.build_orthomosaic(video_path, work_dir, **opts)
+    return jpeg, report, {"priors": "none", "priorsReason": reason}
 
 
 def run_job(account_id, video_pk, source_url: str) -> Dict[str, Any]:
@@ -150,13 +181,13 @@ def run_job(account_id, video_pk, source_url: str) -> Dict[str, Any]:
             else:
                 video_path = azure_blob.download_blob_to_temp(source_url)
                 work_dir = tempfile.mkdtemp(prefix="dvsa-ortho-")
-            jpeg, report = ortho.build_orthomosaic(video_path, work_dir, **opts)
+            jpeg, report, used = _build(account_id, video_pk, video_path, work_dir, opts, config)
             blob_name = ortho.orthomosaic_blob_name(account_id, video_pk)
             url = azure_blob.put_blob_and_sas(config, blob_name, jpeg)
             summary = report.get("output", {})
-            logger.info("orthomosaic for video %s uploaded (%s)", video_pk, summary)
+            logger.info("orthomosaic for video %s uploaded (%s, %s)", video_pk, summary, used)
             return _set_state(account_id, video_pk, COMPLETED, downloadUrl=url,
-                              blob=blob_name, output=summary)
+                              blob=blob_name, output=summary, **used)
     except Exception as exc:  # noqa: BLE001 - must never impact the rest of the system
         unavailable = type(exc).__name__ == "OrthomosaicUnavailable" or "Docker" in str(exc)
         logger.warning("orthomosaic for video %s %s: %s", video_pk,

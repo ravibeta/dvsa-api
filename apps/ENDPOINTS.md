@@ -42,7 +42,7 @@ These tables list every route declared in an `apps/<folder>/urls.py`, read from 
 | PUT | `/api/v1/videos/corners/` | Owner | Find the four survey-area corner frames, from SRT GPS when available, otherwise from ORB feature geometry |
 | POST | `/api/v1/videos/extract-frames/` | Owner | Extract salient or every-Nth (`stride`) frames into the shared blob layout; returns pages of frames |
 | PUT, GET | `/api/v1/videos/vehicles/` | Owner | Detect and track vehicles (YOLO + SORT, moving vs stationary) into an annotated MP4. PUT starts the job, GET polls and returns a read link. |
-| PUT, GET | `/api/v1/videos/orthomosaic/` | Owner | Build an unreferenced orthomosaic with OpenDroneMap. PUT starts the job, GET polls. |
+| PUT, GET | `/api/v1/videos/orthomosaic/` | Owner | Build an orthomosaic with OpenDroneMap. PUT starts the job, GET polls. An optional `flight_log` file (DJI flight record, versions 6 to 12) gives each frame its GPS position, placed in the flight using the video's `slam` 3D reconstruction; without one, OpenDroneMap runs alone (`priors`/`priorsReason` say which). |
 | PUT, GET | `/api/v1/videos/vggt-slam/` | Owner | VGGT 3D reconstruction with a CLIP semantic map, occupancy grid, 2D orthomosaic with flight path, and open-vocabulary search. Stages are resumable. PUT starts or runs a search, GET polls. |
 | GET, POST | `/api/v1/videos/video-entities/` | Owner | List the caller's VideoEntity rows (requires `?account_id=`), or create one |
 | GET, PUT, PATCH, DELETE | `/api/v1/videos/video-entities/<pk>/` | Owner | One VideoEntity; another account's row returns 404 |

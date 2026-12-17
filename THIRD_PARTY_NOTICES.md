@@ -48,6 +48,16 @@ downloads them, separately from dvsa-api's GPL-3.0 terms.
 Citations: Maggio et al., *VGGT-SLAM: Dense RGB SLAM Optimized on the SL(4) Manifold*, 2025;
 Izquierdo and Civera, *Optimal Transport Aggregation for Visual Place Recognition* (SALAD), CVPR 2024.
 
+## Orthomosaic (`/api/v1/videos/orthomosaic/`, optional)
+| Component | Origin | License | Notes |
+|---|---|---|---|
+| OpenDroneMap (`opendronemap/odm` image) | <https://github.com/OpenDroneMap/ODM> | AGPL-3.0 | Pulled by the operator and run as a separate container; not redistributed. |
+| Docker CLI (static binary) | <https://download.docker.com/linux/static/stable/> | Apache-2.0 | Installed in `docker/vggt/Dockerfile` to start the OpenDroneMap container. |
+
+The DJI flight record reader (`core/azure/dji_flight_log.py`) is written for dvsa-api from the
+record layout documented by dji-log-parser (<https://github.com/lvauvillier/dji-log-parser>, MIT);
+no code is copied from it.
+
 ## Vehicle tracking (`/api/v1/videos/vehicles/`, optional)
 | Component | Origin | License |
 |---|---|---|

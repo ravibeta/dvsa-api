@@ -484,6 +484,13 @@ DVSA_ORTHOMOSAIC_FAST = os.environ.get("DVSA_ORTHOMOSAIC_FAST", "false")
 DVSA_ORTHOMOSAIC_MAX_JOBS = os.environ.get("DVSA_ORTHOMOSAIC_MAX_JOBS", "1")   # concurrent ODM runs
 # Empty = temporary work dir, deleted after upload. Set a path to keep the ODM project cache.
 DVSA_ORTHOMOSAIC_WORK_DIR = os.environ.get("DVSA_ORTHOMOSAIC_WORK_DIR", "")
+# API in a container: the named volume mounted at DVSA_ORTHOMOSAIC_WORK_DIR, so the sibling ODM
+# container started through the host's Docker sees the same files (read from the environment).
+DVSA_ORTHOMOSAIC_DOCKER_VOLUME = os.environ.get("DVSA_ORTHOMOSAIC_DOCKER_VOLUME", "")
+# With a flight record (PUT /orthomosaic/ flight_log): how far ODM may move each GPS position, and
+# for a forward-tilted camera, the bottom share of each frame kept (the top sees the horizon).
+DVSA_ORTHOMOSAIC_GPS_ACCURACY_M = os.environ.get("DVSA_ORTHOMOSAIC_GPS_ACCURACY_M", "10")
+DVSA_ORTHOMOSAIC_MASK_KEEP_BOTTOM = os.environ.get("DVSA_ORTHOMOSAIC_MASK_KEEP_BOTTOM", "0.55")
 
 # Direct-to-cloud uploads (`/media/`), analytics jobs (`/jobs/`) and live alerts
 # (`/webhooks/`, `ws/alerts/`, `ws/flights/<id>/telemetry/`). Storage goes through the
