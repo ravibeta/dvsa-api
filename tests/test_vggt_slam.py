@@ -679,6 +679,8 @@ class TestSlamEngine:
         script, args, paths = calls[0]
         assert script.endswith("reconstruct_slam.py")
         assert args[args.index("--min_inliers") + 1] == "40" and args[args.index("--lc_thres") + 1] == "0.95"
+        assert args[args.index("--loop_max_error") + 1] == "50.0" and args[args.index("--loop_sigma") + 1] == "0.5"
+        assert args[args.index("--max_depth_ratio") + 1] == "1.5"
         assert paths == ["/x/vggt", "/x/vggt-slam", "/x/salad"]
 
 
@@ -737,6 +739,82 @@ class TestReconstructSlamScript:
         runner.min_inliers = 60
         assert runner(frames, compute_similarity=True)["image_match_ratio"] == 0.0
         assert [c["accepted"] for c in runner.checks] == [True, False]
+
+    def test_depth_ratio_compares_the_two_frames(self, rs):
+        import torch
+
+        depth = torch.stack([torch.full((4, 4, 1), 10.0), torch.full((4, 4, 1), 25.0)])[None]
+        assert rs.depth_ratio(depth) == pytest.approx(2.5)
+        assert rs.depth_ratio(None) is None
+        assert rs.depth_ratio(torch.zeros(1, 2, 4, 4, 1)) is None
+
+    def test_height_gate_rejects_pairs_at_different_heights(self, rs, monkeypatch):
+        import torch
+
+        monkeypatch.setattr(rs, "orb_inliers", lambda a, b: (900, 800))
+        depth = torch.stack([torch.full((4, 4, 1), 10.0), torch.full((4, 4, 1), 25.0)])[None]
+        model = lambda images: {"depth": depth}  # noqa: E731
+        frames = torch.zeros(2, 3, 4, 4)
+        assert rs.VggtRunner(model, 40)(frames, compute_similarity=True)["image_match_ratio"] == 1.0
+        gated = rs.VggtRunner(model, 40, max_depth_ratio=1.5)
+        assert gated(frames, compute_similarity=True)["image_match_ratio"] == 0.0
+        assert gated.checks[0]["depth_ratio"] == 2.5
+
+    def test_loop_guard_drops_a_loop_that_contradicts_the_map(self, rs):
+        gtsam = pytest.importorskip("gtsam")  # Linux/macOS only: runs in docker/vggt
+        from gtsam.symbol_shorthand import X
+
+        class Graph:  # the parts of VGGT-SLAM's PoseGraph that LoopGuard uses
+            def __init__(self):
+                self.graph, self.values = gtsam.NonlinearFactorGraph(), gtsam.Values()
+                self.noise = gtsam.noiseModel.Diagonal.Sigmas(np.full(15, 0.05))
+
+            def add(self, key, h):
+                self.values.insert(X(key), gtsam.SL4(h))
+
+            def add_between_factor(self, k1, k2, h, noise):
+                self.graph.add(gtsam.BetweenFactorSL4(X(k1), X(k2), gtsam.SL4(h), noise))
+
+            def optimize(self):
+                self.values = gtsam.LevenbergMarquardtOptimizer(self.graph, self.values).optimize()
+
+        class Submap:
+            def __init__(self, sid, lc):
+                self.sid, self.lc = sid, lc
+
+            def get_id(self):
+                return self.sid
+
+            def get_lc_status(self):
+                return self.lc
+
+        def run(max_error):
+            solver = mock.Mock()
+            solver.graph = Graph()
+            solver.map.get_submaps.return_value = [Submap(0, False), Submap(10, True)]
+            guard = rs.LoopGuard(solver, max_error=max_error)
+            g = solver.graph
+            step = np.eye(4)
+            step[0, 3] = 1.0
+            for k in range(3):
+                g.add(k, np.linalg.matrix_power(step, k))
+            g.graph.add(gtsam.PriorFactorSL4(X(0), gtsam.SL4(np.eye(4)), gtsam.noiseModel.Diagonal.Sigmas(np.full(15, 1e-6))))
+            g.add_between_factor(0, 1, step, g.noise)
+            g.add_between_factor(1, 2, step, g.noise)
+            g.add(10, np.eye(4))
+            g.add(11, step)
+            g.add_between_factor(2, 10, np.eye(4), g.noise)
+            g.add_between_factor(10, 11, np.eye(4), g.noise)
+            far = np.eye(4)
+            far[1, 3] = 3.0  # claims node 11 is 3 units sideways of node 0
+            g.add_between_factor(11, 0, far, g.noise)
+            guard.optimize()
+            return guard.log
+
+        kept = run(max_error=0)
+        assert len(kept) == 1 and kept[0]["nodes"] == [11, 0] and kept[0]["kept"] and kept[0]["error_before"] > 50
+        dropped = run(max_error=50)
+        assert not dropped[0]["kept"] and "error_after" not in dropped[0]
 
     def test_points_stay_in_camera_frame(self, rs, monkeypatch):
         import sys

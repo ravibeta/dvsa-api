@@ -32,6 +32,9 @@ Changes (made here at run time; the downloaded files are not edited):
      cast to float32.
   7. The SALAD checkpoint is downloaded from serizba/salad's release into torch hub's checkpoint
      folder (where VGGT-SLAM's ``ImageRetrieval`` reads it).
+  8. Loop guards (all off by default here; the pipeline turns them on): ``--loop_sigma`` loosens
+     loop factors, ``--loop_max_error`` drops loops that disagree with the map before they are
+     optimised, ``--max_depth_ratio`` rejects loop pairs taken at very different heights.
 """
 
 import argparse
@@ -46,6 +49,7 @@ import numpy as np
 import torch
 
 TARGET_H, TARGET_W = 294, 518
+ODOMETRY_SIGMA = 0.05  # VGGT-SLAM's PoseGraph inner/intra submap sigma
 SALAD_URL = "https://github.com/serizba/salad/releases/download/v1.0.0/dino_salad.ckpt"
 
 
@@ -85,9 +89,10 @@ def camera_points(depth_map, extrinsics_cam, intrinsics_cam):
 class VggtRunner:
     """Calls Meta's VGGT the way VGGT-SLAM's solver calls its fork (changes 3 and 6)."""
 
-    def __init__(self, model, min_inliers: int):
+    def __init__(self, model, min_inliers: int, max_depth_ratio: float = 0.0):
         self.model = model
         self.min_inliers = min_inliers
+        self.max_depth_ratio = max_depth_ratio  # 0 = no height gate
         self.checks = []
 
     def __call__(self, images, compute_similarity: bool = False):
@@ -102,10 +107,84 @@ class VggtRunner:
                  for k, v in preds.items()}
         if compute_similarity:
             matches, inliers = orb_inliers(to_uint8(images[0]), to_uint8(images[1]))
+            ratio = depth_ratio(preds.get("depth"), preds.get("depth_conf"))
             accepted = inliers >= self.min_inliers
-            self.checks.append({"matches": matches, "inliers": inliers, "accepted": bool(accepted)})
+            if self.max_depth_ratio and ratio is not None and ratio > self.max_depth_ratio:
+                accepted = False
+            self.checks.append({"matches": matches, "inliers": inliers,
+                                "depth_ratio": None if ratio is None else round(ratio, 3), "accepted": bool(accepted)})
             preds["image_match_ratio"] = 1.0 if accepted else 0.0  # VGGT-SLAM accepts >= 0.95
         return preds
+
+
+def depth_ratio(depth, conf=None):
+    """Fix 3: larger / smaller median depth of the two loop frames (1.0 = same height), or None."""
+    if depth is None:
+        return None
+    d = depth.detach().float().reshape(2, -1).cpu().numpy()
+    if conf is not None:
+        c = conf.detach().float().reshape(2, -1).cpu().numpy()
+        meds = [float(np.median(d[i][c[i] >= np.percentile(c[i], 50)])) for i in range(2)]
+    else:
+        meds = [float(np.median(d[i])) for i in range(2)]
+    if min(meds) <= 0:
+        return None
+    return max(meds) / min(meds)
+
+
+class LoopGuard:
+    """Fixes 1 and 2 on VGGT-SLAM's pose graph.
+
+    1. Factors that touch a loop-closure submap get ``loop_sigma`` instead of the odometry sigma
+       (VGGT-SLAM uses 0.05 for both), so a loop pulls the map less hard.
+    2. A loop whose closing factor disagrees with the current map (its error before optimisation
+       exceeds ``max_error``) is removed before the graph is optimised. After optimisation the
+       error is always small, because the graph bends to satisfy the loop. Errors are measured at the
+       odometry sigma, so the threshold means the same whatever ``loop_sigma`` is.
+    """
+
+    def __init__(self, solver, loop_sigma: float = 0.0, max_error: float = 0.0):
+        import gtsam
+
+        self.solver, self.max_error = solver, max_error
+        self.noise = gtsam.noiseModel.Diagonal.Sigmas(np.full(15, loop_sigma)) if loop_sigma else None
+        # Errors are judged at VGGT-SLAM's odometry sigma (0.05), so max_error does not depend on loop_sigma.
+        self.error_scale = (loop_sigma / ODOMETRY_SIGMA) ** 2 if loop_sigma else 1.0
+        self.pending, self.log = [], []
+        graph = solver.graph
+        self._add = graph.add_between_factor
+        graph.add_between_factor = self.add_between_factor
+
+    def _lc_nodes(self):
+        out = set()
+        for sm in self.solver.map.get_submaps():
+            if sm.get_lc_status():
+                out.update((sm.get_id(), sm.get_id() + 1))
+        return out
+
+    def add_between_factor(self, key1, key2, relative_h, noise):
+        lc = self._lc_nodes()
+        touches = key1 in lc or key2 in lc
+        index = self.solver.graph.graph.size()
+        self._add(key1, key2, relative_h, self.noise if (touches and self.noise is not None) else noise)
+        if key1 in lc and key2 not in lc and key1 - 1 in lc:  # lc frame 1 -> earlier submap: the closing factor
+            self.pending.append({"index": index, "nodes": [int(key1), int(key2)]})
+
+    def optimize(self):
+        graph = self.solver.graph
+        for loop in self.pending:
+            err = float(graph.graph.at(loop["index"]).error(graph.values)) * self.error_scale
+            loop["error_before"] = round(err, 3)
+            loop["kept"] = not (self.max_error and err > self.max_error)
+            if not loop["kept"]:
+                graph.graph.remove(loop["index"])
+        graph.optimize()
+        for loop in self.pending:
+            if loop["kept"]:
+                loop["error_after"] = round(float(graph.graph.at(loop["index"]).error(graph.values))
+                                            * self.error_scale, 3)
+        self.log.extend(self.pending)
+        self.pending = []
 
 
 def install_shims():
@@ -152,6 +231,12 @@ def main():
                    help="SALAD descriptor distance below which a frame is a loop candidate (VGGT-SLAM default)")
     p.add_argument("--max_loops", type=int, default=1, help="Loop closures per submap (0 disables loop closure)")
     p.add_argument("--min_inliers", type=int, default=40, help="ORB/RANSAC inliers that accept a loop")
+    p.add_argument("--loop_sigma", type=float, default=0.0,
+                   help="Noise sigma of loop-closure factors (0 = VGGT-SLAM's 0.05, same as odometry)")
+    p.add_argument("--loop_max_error", type=float, default=0.0,
+                   help="Remove a loop whose factor error against the map before optimisation exceeds this (0 = keep all)")
+    p.add_argument("--max_depth_ratio", type=float, default=0.0,
+                   help="Reject a loop when one frame's median depth is this many times the other's (0 = off)")
     args = p.parse_args()
 
     os.makedirs(args.pointclouds, exist_ok=True)
@@ -171,9 +256,10 @@ def main():
     if args.precision == "bf16":
         model.aggregator = model.aggregator.to(torch.bfloat16)
     model = model.to("cuda").eval()
-    runner = VggtRunner(model, args.min_inliers)
+    runner = VggtRunner(model, args.min_inliers, args.max_depth_ratio)
 
     solver = solver_mod.Solver(init_conf_threshold=args.conf_percentile, lc_thres=args.lc_thres)
+    guard = LoopGuard(solver, args.loop_sigma, args.loop_max_error)
     candidates = []
     find = solver.image_retrieval.find_loop_closures
 
@@ -190,8 +276,9 @@ def main():
     for i, chunk in enumerate(chunks):
         preds = solver.run_predictions(chunk, runner, args.max_loops, None, None)
         solver.add_points(preds)
-        solver.graph.optimize()
-        print(f"submap {i + 1}/{len(chunks)}: {len(chunk)} frames, loops so far {solver.graph.get_num_loops()}",
+        guard.optimize()
+        kept = sum(1 for lp in guard.log if lp["kept"])
+        print(f"submap {i + 1}/{len(chunks)}: {len(chunk)} frames, loops kept so far {kept}",
               flush=True)
 
     graph = solver.graph
@@ -226,7 +313,9 @@ def main():
 
     summary = {"engine": "slam", "frames": len(written), "submaps": len(chunks),
                "submap_size": args.submap_size, "loop_candidates": len(candidates),
-               "loop_closures": int(graph.get_num_loops()), "loop_checks": runner.checks,
+               "loop_closures": sum(1 for lp in guard.log if lp["kept"]), "loop_checks": runner.checks,
+               "loop_factors": guard.log, "loop_sigma": args.loop_sigma, "loop_max_error": args.loop_max_error,
+               "max_depth_ratio": args.max_depth_ratio,
                "candidates": candidates, "lc_thres": args.lc_thres, "min_inliers": args.min_inliers,
                "conf_percentile": args.conf_percentile, "checkpoint": args.checkpoint, "device": "cuda",
                "precision": args.precision,
@@ -234,7 +323,7 @@ def main():
     with open(os.path.join(args.pointclouds, "reconstruction.json"), "w", encoding="utf-8") as fh:
         json.dump(summary, fh, indent=1)
     print(f"Exported {len(written)} keyframe .npz files to {args.pointclouds}/ "
-          f"({len(chunks)} submaps, {graph.get_num_loops()} loop closures of {len(candidates)} candidates)")
+          f"({len(chunks)} submaps, {sum(1 for lp in guard.log if lp['kept'])} loop closures of {len(candidates)} candidates)")
 
 
 if __name__ == "__main__":

@@ -187,8 +187,11 @@ def _reconstruct_params(opts: Dict[str, Any]) -> Dict[str, Any]:
     return params
 
 
-# reconstruct_slam.py arguments: VGGT-SLAM's defaults, plus the ORB/RANSAC loop check.
-SLAM_DEFAULTS = {"submap_size": 16, "lc_thres": 0.95, "max_loops": 1, "min_inliers": 40}
+# reconstruct_slam.py arguments: VGGT-SLAM's submap and retrieval defaults, the ORB/RANSAC loop
+# check, and the loop guards measured on video 1 (LINEAGE.md): loop factors 10x looser than
+# odometry, loops that disagree with the map by more than 50 dropped, height gate 1.5.
+SLAM_DEFAULTS = {"submap_size": 16, "lc_thres": 0.95, "max_loops": 1, "min_inliers": 40,
+                 "loop_sigma": 0.5, "loop_max_error": 50.0, "max_depth_ratio": 1.5}
 
 
 def plan(opts: Dict[str, Any], queries: List[str]) -> List[Dict[str, Any]]:

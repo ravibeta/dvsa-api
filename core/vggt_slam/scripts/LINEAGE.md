@@ -112,5 +112,20 @@ Changes, applied at run time:
    optical-flow keyframe selection is not used.
 6. The aggregator runs in bf16 under autocast, the track head is dropped, and outputs are cast to float32.
 7. The SALAD checkpoint is downloaded from serizba/salad's v1.0.0 release into torch hub's checkpoint folder.
+8. Loop guards. With VGGT-SLAM's own settings, video 1 accepted 16 of 19 loops and came out smeared: 60 path
+   crossings, against 27 with loop closure off. Most loops were real revisits (372–1,142 ORB inliers), but the
+   relative pose VGGT gives for the two frames was far from the map. Three guards, which the pipeline turns on:
+   - `loop_sigma` 0.5: loop factors get 10× the odometry sigma (0.05), so a loop pulls the map less hard. Alone,
+     this gave 54 crossings.
+   - `loop_max_error` 50: before optimising, each loop's closing factor is scored against the current map, at the
+     odometry sigma. Loops above the threshold are dropped. On video 1 the errors split into 0.1–16 and
+     116–2,130, so the threshold sits in the gap. 3 of 16 loops were kept, and the smearing went away.
+   - `max_depth_ratio` 1.5: a loop pair is rejected when one frame's median depth is more than 1.5× the other's.
+     Video 1 flew at one height (ratios 1.00–1.02), so this gate never triggered there.
+
+   With all three, video 1 gives 3 loops, 41 path crossings, and a map close to the no-loop one, with the repeated
+   passes pulled slightly together. Path crossings over-count here, because a back-and-forth flight really does
+   cross itself. Whole-image matching against the stitched orthomosaic stayed low for every run (9–37 matches;
+   video 2, where the two images show the same map, gives 131), so neither number settles which map is better.
 
 `reconstruction.json` also records the submaps, the loop candidates, every ORB check and the accepted loop closures.
