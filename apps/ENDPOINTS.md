@@ -37,7 +37,7 @@ These tables list every route declared in an `apps/<folder>/urls.py`, read from 
 | GET, PUT, PATCH, DELETE | `/api/v1/videos/<pk>/` | JWT; writes only by the owner | Read, update or delete one video record |
 | POST | `/api/v1/videos/<pk>/process/` | JWT | Start processing a video record |
 | POST | `/api/v1/videos/upload-video/` | Owner | Upload an MP4 (multipart) to the account's container and register a VideoEntity, which starts ingestion and indexing |
-| PUT | `/api/v1/videos/chat/` | Owner | Answer a question about the account's video. Grounded on indexed frames, with the 3D map as a fallback when search is offline (heatmap and keyframe time). |
+| PUT | `/api/v1/videos/chat/` | Owner | Answer a question about the account's video. Grounded on indexed frames, with the 3D map as a fallback when search is offline (heatmap and keyframe time). When the `baseline-test` Qwen model is up, it rewrites the answer to address the question, looking at the heatmap and the orthomosaic (`refinedBy: "qwen"`, original in `draftText`). Questions over 500 characters get a 400; injection attempts get a refusal with `blocked: true`. Links, markup and credentials are removed from answers. |
 | PUT | `/api/v1/videos/baseline-test/` | Owner | Raw `qwen2.5vl:7b` (Ollama) answer with the same request shape as chat, for side-by-side comparison |
 | PUT | `/api/v1/videos/corners/` | Owner | Find the four survey-area corner frames, from SRT GPS when available, otherwise from ORB feature geometry |
 | POST | `/api/v1/videos/extract-frames/` | Owner | Extract salient or every-Nth (`stride`) frames into the shared blob layout; returns pages of frames |

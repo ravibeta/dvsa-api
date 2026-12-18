@@ -339,6 +339,22 @@ DVSA_QWEN_ONNX_MODEL_PATH = os.environ.get("DVSA_QWEN_ONNX_MODEL_PATH", "")
 # directly against the regular agentic chat endpoint. No Azure involved.
 DVSA_OLLAMA_HOST = os.environ.get("DVSA_OLLAMA_HOST", "http://localhost:8848")
 DVSA_OLLAMA_QWEN_MODEL = os.environ.get("DVSA_OLLAMA_QWEN_MODEL", "qwen2.5vl:7b")
+# Chat second pass (core/azure/chat_refine.py): when that Ollama model is up, it rewrites
+# each chat answer to address the question, looking at the answer's 3D-map image and the
+# video's orthomosaic. Any failure or timeout keeps the original answer.
+DVSA_CHAT_QWEN_REFINE = os.environ.get("DVSA_CHAT_QWEN_REFINE", "true")
+DVSA_CHAT_QWEN_TIMEOUT_S = os.environ.get("DVSA_CHAT_QWEN_TIMEOUT_S", "45")
+DVSA_CHAT_QWEN_NUM_PREDICT = os.environ.get("DVSA_CHAT_QWEN_NUM_PREDICT", "512")
+DVSA_CHAT_QWEN_IMAGE_MAX_SIDE = os.environ.get("DVSA_CHAT_QWEN_IMAGE_MAX_SIDE", "1024")
+# Prompt-injection safeguards for chat and baseline-test (core/azure/chat_guard.py): question
+# cleaning and length limit, StackOne Defender on the question (QUERY threshold) and on
+# retrieved text / tool results / the draft (DATA threshold), tool arguments pinned to the
+# request's account, and links/markup/secrets removed from answers.
+DVSA_CHAT_GUARD = os.environ.get("DVSA_CHAT_GUARD", "true")
+DVSA_CHAT_GUARD_DEFENDER = os.environ.get("DVSA_CHAT_GUARD_DEFENDER", "true")
+DVSA_CHAT_MAX_QUERY_CHARS = os.environ.get("DVSA_CHAT_MAX_QUERY_CHARS", "500")
+DVSA_CHAT_GUARD_QUERY_THRESHOLD = os.environ.get("DVSA_CHAT_GUARD_QUERY_THRESHOLD", "0.9")
+DVSA_CHAT_GUARD_DATA_THRESHOLD = os.environ.get("DVSA_CHAT_GUARD_DATA_THRESHOLD", "0.52")
 
 # Sample object/scene image URIs used by object-in-scene search.
 SAMPLE_OBJECT_URI = os.environ.get("SAMPLE_OBJECT_URI", "")

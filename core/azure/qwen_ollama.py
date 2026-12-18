@@ -38,15 +38,73 @@ OLLAMA_OPTIONS = {
 ClientFactory = Callable[[str], Any]
 
 
-def _default_client_factory(host: str) -> Any:
-    """Build a real Ollama client pointed at ``host``.
+DEFAULT_TIMEOUT_S = 120.0
+
+
+class _RestClient:
+    """Minimal stand-in for ``ollama.Client`` over Ollama's REST API.
+
+    Used when the ``ollama`` package is not installed: ``POST /api/chat`` with
+    ``stream: false`` is the same call the package makes, and images go as
+    base64 strings, as the package encodes them.
+    """
+
+    def __init__(self, host: str, timeout: float = DEFAULT_TIMEOUT_S):
+        self.host = host.rstrip("/")
+        self.timeout = timeout
+
+    def chat(self, model, messages, options=None):
+        import base64  # noqa: PLC0415
+
+        import requests  # noqa: PLC0415
+
+        wire = []
+        for msg in messages:
+            msg = dict(msg)
+            if msg.get("images"):
+                msg["images"] = [
+                    base64.b64encode(img).decode("ascii") if isinstance(img, (bytes, bytearray)) else img
+                    for img in msg["images"]
+                ]
+            wire.append(msg)
+        resp = requests.post(
+            f"{self.host}/api/chat",
+            json={"model": model, "messages": wire, "options": options or {}, "stream": False},
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+def _default_client_factory(host: str, timeout: float = DEFAULT_TIMEOUT_S) -> Any:
+    """Build an Ollama client pointed at ``host``.
 
     Lazily imports ``ollama`` (an optional, opt-in dependency) so the module
-    stays importable without it.
+    stays importable without it; without the package the REST client above
+    makes the same call.
     """
-    import ollama  # noqa: PLC0415
+    try:
+        import ollama  # noqa: PLC0415
+    except ImportError:
+        return _RestClient(host, timeout)
+    return ollama.Client(host=host, timeout=timeout)
 
-    return ollama.Client(host=host)
+
+def ollama_available(host: str, model: str, timeout: float = 2.0) -> bool:
+    """True when the Ollama server at ``host`` answers quickly and serves ``model``."""
+    if not host or not model:
+        return False
+    import requests  # noqa: PLC0415
+
+    try:
+        resp = requests.get(f"{host.rstrip('/')}/api/tags", timeout=timeout)
+        resp.raise_for_status()
+        names = {m.get("name") for m in resp.json().get("models", [])}
+        names |= {m.get("model") for m in resp.json().get("models", [])}
+    except Exception as exc:  # noqa: BLE001
+        logger.info("Ollama not available at %s: %s", host, exc)
+        return False
+    return model in names
 
 
 def run_ollama_qwen(
@@ -55,29 +113,33 @@ def run_ollama_qwen(
     query_text: str,
     image_bytes: Optional[bytes] = None,
     *,
+    images: Optional[list] = None,
+    options: Optional[dict] = None,
+    timeout: float = DEFAULT_TIMEOUT_S,
     client_factory: Optional[ClientFactory] = None,
 ) -> str:
     """Answer ``query_text`` with a local Ollama ``qwen2.5vl:7b`` model.
 
-    Sends the question (and ``image_bytes`` when supplied, as the demonstrated
-    script does) to the model and returns only its reply. Degrades to
-    ``"No comment."`` when the host/model is unset, the ``ollama`` package is
-    missing, or the server call fails — keeping the endpoint safe to hit on a
-    box where Ollama has not (yet) been provisioned.
+    Sends the question (and ``image_bytes`` / ``images`` when supplied, as the
+    demonstrated script does) to the model and returns only its reply. Degrades
+    to ``"No comment."`` when the host/model is unset or the server call fails —
+    keeping the endpoint safe to hit on a box where Ollama has not (yet) been
+    provisioned. ``options`` overrides :data:`OLLAMA_OPTIONS` key by key.
     """
     if not host or not model:
         logger.info("Ollama baseline missing host/model; no comment")
         return "No comment."
 
     message: dict = {"role": "user", "content": query_text}
-    if image_bytes:
-        message["images"] = [image_bytes]
+    all_images = ([image_bytes] if image_bytes else []) + list(images or [])
+    if all_images:
+        message["images"] = all_images
 
-    factory = client_factory or _default_client_factory
     try:
-        client = factory(host)
+        client = (client_factory(host) if client_factory
+                  else _default_client_factory(host, timeout))
         response = client.chat(
-            model=model, messages=[message], options=OLLAMA_OPTIONS
+            model=model, messages=[message], options={**OLLAMA_OPTIONS, **(options or {})}
         )
         text = response["message"]["content"]
     except Exception as exc:  # noqa: BLE001

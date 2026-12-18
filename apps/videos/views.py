@@ -438,6 +438,9 @@ class ChatAPIView(APIView):
         if not account_id or not query_text:
             return Response({"error": "query and account_id are required"},
                              status=status.HTTP_400_BAD_REQUEST)
+        query_text, refusal = _guard_query(query_text)
+        if refusal is not None:
+            return refusal
 
         try:
             env = create_session_azure_environment(
@@ -446,11 +449,46 @@ class ChatAPIView(APIView):
             media = {}
             answer = env.ask(query_text, str(account_id),
                               video_id=str(video_id) if video_id else None, media=media)
-            return Response({"text": answer, "imageUrl": media.get("imageUrl"), "downloadUrl": None},
-                             status=status.HTTP_200_OK)
         except Exception as exc:  # noqa: BLE001
             logger.exception("chat failed")
             return Response({"error": str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        # Second pass: when the local Qwen VLM (the /baseline-test model) is up, it rewrites
+        # the answer to address the question itself, looking at the 3D-map image and the
+        # orthomosaic. Any failure keeps the answer above.
+        refined = None
+        try:
+            from core.azure import chat_refine
+
+            refined = chat_refine.refine(query_text, answer, account_id,
+                                         video_id=str(video_id) if video_id else None,
+                                         image_url=media.get("imageUrl"))
+        except Exception:  # noqa: BLE001
+            logger.exception("chat refine failed; keeping the original answer")
+        from core.azure.chat_guard import clean_answer
+
+        body = {"text": clean_answer(refined or answer), "imageUrl": media.get("imageUrl"),
+                "downloadUrl": None, "refinedBy": "qwen" if refined else "none"}
+        if refined:
+            body["draftText"] = clean_answer(answer)
+        return Response(body, status=status.HTTP_200_OK)
+
+
+def _guard_query(query_text):
+    """``(cleaned question, None)``, or ``(None, Response)`` when the question is refused.
+
+    Empty or over-long questions get a 400; injection attempts get a normal reply that
+    explains what can be asked (``blocked: true``), so the chat shows it as an answer.
+    """
+    from core.azure import chat_guard
+
+    check = chat_guard.check_query(str(query_text))
+    if check.ok:
+        return check.text, None
+    if check.reason == "injection":
+        return None, Response({"text": check.message, "imageUrl": None, "downloadUrl": None,
+                               "refinedBy": "none", "blocked": True}, status=status.HTTP_200_OK)
+    return None, Response({"error": check.message}, status=status.HTTP_400_BAD_REQUEST)
 
 
 class BaselineTestAPIView(APIView):
@@ -475,17 +513,22 @@ class BaselineTestAPIView(APIView):
             return Response({"error": "query and account_id are required"},
                              status=status.HTTP_400_BAD_REQUEST)
 
+        query_text, refusal = _guard_query(query_text)
+        if refusal is not None:
+            return refusal
+
         image_file = request.FILES.get("image")
         image_bytes = image_file.read() if image_file else None
 
         try:
+            from core.azure.chat_guard import clean_answer
             from core.azure.qwen_ollama import run_ollama_qwen
 
             cfg = AzureEnvironmentConfig.from_settings()
             answer = run_ollama_qwen(
                 cfg.ollama_host, cfg.ollama_qwen_model, query_text, image_bytes
             )
-            return Response({"text": answer, "imageUrl": None, "downloadUrl": None},
+            return Response({"text": clean_answer(answer), "imageUrl": None, "downloadUrl": None},
                              status=status.HTTP_200_OK)
         except Exception as exc:  # noqa: BLE001
             logger.exception("baseline-test failed")
