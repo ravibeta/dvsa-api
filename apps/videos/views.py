@@ -438,6 +438,9 @@ class ChatAPIView(APIView):
         if not account_id or not query_text:
             return Response({"error": "query and account_id are required"},
                              status=status.HTTP_400_BAD_REQUEST)
+        query_text, refusal = _guard_query(query_text)
+        if refusal is not None:
+            return refusal
 
         try:
             env = create_session_azure_environment(
@@ -462,11 +465,30 @@ class ChatAPIView(APIView):
                                          image_url=media.get("imageUrl"))
         except Exception:  # noqa: BLE001
             logger.exception("chat refine failed; keeping the original answer")
-        body = {"text": refined or answer, "imageUrl": media.get("imageUrl"), "downloadUrl": None,
-                "refinedBy": "qwen" if refined else "none"}
+        from core.azure.chat_guard import clean_answer
+
+        body = {"text": clean_answer(refined or answer), "imageUrl": media.get("imageUrl"),
+                "downloadUrl": None, "refinedBy": "qwen" if refined else "none"}
         if refined:
-            body["draftText"] = answer
+            body["draftText"] = clean_answer(answer)
         return Response(body, status=status.HTTP_200_OK)
+
+
+def _guard_query(query_text):
+    """``(cleaned question, None)``, or ``(None, Response)`` when the question is refused.
+
+    Empty or over-long questions get a 400; injection attempts get a normal reply that
+    explains what can be asked (``blocked: true``), so the chat shows it as an answer.
+    """
+    from core.azure import chat_guard
+
+    check = chat_guard.check_query(str(query_text))
+    if check.ok:
+        return check.text, None
+    if check.reason == "injection":
+        return None, Response({"text": check.message, "imageUrl": None, "downloadUrl": None,
+                               "refinedBy": "none", "blocked": True}, status=status.HTTP_200_OK)
+    return None, Response({"error": check.message}, status=status.HTTP_400_BAD_REQUEST)
 
 
 class BaselineTestAPIView(APIView):
@@ -491,17 +513,22 @@ class BaselineTestAPIView(APIView):
             return Response({"error": "query and account_id are required"},
                              status=status.HTTP_400_BAD_REQUEST)
 
+        query_text, refusal = _guard_query(query_text)
+        if refusal is not None:
+            return refusal
+
         image_file = request.FILES.get("image")
         image_bytes = image_file.read() if image_file else None
 
         try:
+            from core.azure.chat_guard import clean_answer
             from core.azure.qwen_ollama import run_ollama_qwen
 
             cfg = AzureEnvironmentConfig.from_settings()
             answer = run_ollama_qwen(
                 cfg.ollama_host, cfg.ollama_qwen_model, query_text, image_bytes
             )
-            return Response({"text": answer, "imageUrl": None, "downloadUrl": None},
+            return Response({"text": clean_answer(answer), "imageUrl": None, "downloadUrl": None},
                              status=status.HTTP_200_OK)
         except Exception as exc:  # noqa: BLE001
             logger.exception("baseline-test failed")

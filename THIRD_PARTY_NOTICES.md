@@ -58,6 +58,13 @@ The DJI flight record reader (`core/azure/dji_flight_log.py`) is written for dvs
 record layout documented by dji-log-parser (<https://github.com/lvauvillier/dji-log-parser>, MIT);
 no code is copied from it.
 
+## Chat prompt-injection safeguards (`/api/v1/videos/chat/`, `/baseline-test/`)
+| Component | Origin | License | Notes |
+|---|---|---|---|
+| StackOne Defender (`stackone-defender`) | <https://github.com/StackOneHQ/defender-py> | Apache-2.0 | Pattern detector and bundled ONNX classifier (`minilm-multihead-v5`, fine-tuned from `sentence-transformers/all-MiniLM-L6-v2`, Apache-2.0), run locally on CPU. |
+| ONNX Runtime (`onnxruntime`) | <https://github.com/microsoft/onnxruntime> | MIT | Runs the Defender classifier. |
+| Hugging Face Tokenizers (`tokenizers`) | <https://github.com/huggingface/tokenizers> | Apache-2.0 | Tokenizer for the Defender classifier. |
+
 ## Vehicle tracking (`/api/v1/videos/vehicles/`, optional)
 | Component | Origin | License |
 |---|---|---|

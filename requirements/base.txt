@@ -53,6 +53,12 @@ tenacity==9.0.0
 # Needed only to run qwen2.5vl:7b against a local Ollama server; the endpoint
 # degrades to "No comment." without it and tests mock it, so it stays opt-in.
 # ollama>=0.3
+# (Without the package, core/azure/qwen_ollama.py calls Ollama's REST API directly.)
+
+# Prompt-injection classifier for chat (core/azure/chat_guard.py), Apache-2.0. Runs locally
+# on CPU with its bundled ONNX model. tokenizers 1.x breaks its model loader (0.9.7).
+stackone-defender[onnx]==0.9.7
+tokenizers>=0.15,<1
 
 # Computer Vision & Image Processing
 opencv-python==4.11.0.86
