@@ -124,6 +124,17 @@ def search(account_id, video_id, embedding: List[float], k: int = 6) -> List[Dic
         return [{"frame": f, "t": t, "content": c, "score": float(s)} for f, t, c, s in cur.fetchall()]
 
 
+def get(account_id, video_id, frames: List[str]) -> List[Dict[str, Any]]:
+    """The stored rows of these keyframes of this account's video (in the order of ``frames``)."""
+    if not frames:
+        return []
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(f"SELECT frame, t, content FROM {TABLE} WHERE account_id = %s AND video_id = %s "
+                    "AND frame = ANY(%s)", (str(account_id), str(video_id), list(frames)))
+        rows = {f: {"frame": f, "t": t, "content": c} for f, t, c in cur.fetchall()}
+    return [rows[f] for f in frames if f in rows]
+
+
 def delete_video(account_id, video_id) -> None:
     with connect() as conn, conn.cursor() as cur:
         cur.execute("SELECT to_regclass(%s)", (TABLE,))

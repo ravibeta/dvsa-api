@@ -366,6 +366,10 @@ DVSA_LOCAL_RAG_EMBED_MODEL = os.environ.get("DVSA_LOCAL_RAG_EMBED_MODEL", "BAAI/
 DVSA_LOCAL_RAG_TOP_K = os.environ.get("DVSA_LOCAL_RAG_TOP_K", "6")
 DVSA_LOCAL_RAG_MIN_SCORE = os.environ.get("DVSA_LOCAL_RAG_MIN_SCORE", "0.5")
 DVSA_LOCAL_RAG_ANSWER_TIMEOUT_S = os.environ.get("DVSA_LOCAL_RAG_ANSWER_TIMEOUT_S", "45")
+# Counting questions: the top keyframes the captions point to are also shown to the vision model.
+DVSA_LOCAL_RAG_LOOK_FRAMES = os.environ.get("DVSA_LOCAL_RAG_LOOK_FRAMES", "3")
+DVSA_LOCAL_RAG_LOOK_MAX_SIDE = os.environ.get("DVSA_LOCAL_RAG_LOOK_MAX_SIDE", "1024")
+DVSA_LOCAL_RAG_LOOK_TIMEOUT_S = os.environ.get("DVSA_LOCAL_RAG_LOOK_TIMEOUT_S", "40")
 
 # Sample object/scene image URIs used by object-in-scene search.
 SAMPLE_OBJECT_URI = os.environ.get("SAMPLE_OBJECT_URI", "")

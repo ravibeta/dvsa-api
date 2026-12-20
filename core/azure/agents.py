@@ -385,12 +385,23 @@ def _local_rag_hits(query_text, account_id, video_id, deadline) -> list:
         return []
 
 
-def _local_rag_answer(query_text, hits, scene, deadline) -> Optional[str]:
+def _local_rag_look(query_text, account_id, video_id, hits, deadline) -> list:
+    try:
+        from core.local_rag import look  # noqa: PLC0415
+
+        return look.look(query_text, account_id, video_id, hits, deadline,
+                         reserve=_LOCAL_RAG_RESERVE_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("local rag look unavailable: %s", exc)
+        return []
+
+
+def _local_rag_answer(query_text, hits, scene, deadline, looks=None) -> Optional[str]:
     try:
         from core.local_rag import answer  # noqa: PLC0415
 
         scene_text = scene.get("text") if scene else None
-        return answer.consolidate(query_text, hits, scene_text, deadline)
+        return answer.consolidate(query_text, hits, scene_text, deadline, looks)
     except Exception as exc:  # noqa: BLE001
         logger.warning("local rag answer failed: %s", exc)
         return None
@@ -1007,11 +1018,13 @@ class FoundryAgents:
             # Local stand-in for the search team (core/local_rag): keyframe captions in pgvector,
             # searched while the 3D map runs, then narrated with the 3D map answer.
             hits = _local_rag_hits(query_text, account_id, video_id, deadline)
+            # Counting questions: the vision model also looks at the top keyframes found above.
+            looks = _local_rag_look(query_text, account_id, video_id, hits, deadline) if hits else []
             answer = self._collect_scene(
                 scene_future, deadline - _LOCAL_RAG_RESERVE_SECONDS if hits else deadline,
             ) or self._scene_overview(account_id, video_id)
             if hits:
-                text = _local_rag_answer(query_text, hits, answer, deadline)
+                text = _local_rag_answer(query_text, hits, answer, deadline, looks)
                 if text:
                     if media is not None and answer and answer.get("image_url"):
                         media["imageUrl"] = answer["image_url"]
