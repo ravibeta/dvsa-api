@@ -65,6 +65,15 @@ no code is copied from it.
 | ONNX Runtime (`onnxruntime`) | <https://github.com/microsoft/onnxruntime> | MIT | Runs the Defender classifier. |
 | Hugging Face Tokenizers (`tokenizers`) | <https://github.com/huggingface/tokenizers> | Apache-2.0 | Tokenizer for the Defender classifier. |
 
+## Local chat retrieval when Azure search is unreachable (`core/local_rag`, optional, `DVSA_LOCAL_RAG`)
+| Component | Origin | License | Notes |
+|---|---|---|---|
+| pgvector (`pgvector/pgvector:pg17` image) | <https://github.com/pgvector/pgvector> | PostgreSQL License | Vector store, run as the `pgvector` service in `docker-compose.vggt.yml`; not bundled. |
+| PostgreSQL | <https://www.postgresql.org/> | PostgreSQL License | Base of the pgvector image. |
+| BAAI `bge-small-en-v1.5` (ONNX) | <https://huggingface.co/BAAI/bge-small-en-v1.5> | MIT | Text embeddings, downloaded from the Hugging Face Hub at first use and run locally on CPU. |
+| `huggingface_hub` | <https://github.com/huggingface/huggingface_hub> | Apache-2.0 | Model download. |
+| Qwen2.5-VL-7B-Instruct (`qwen2.5vl:7b`) and Qwen2.5-7B-Instruct (`qwen2.5:7b-instruct`) | <https://github.com/QwenLM> | Apache-2.0 | Keyframe captions and answers, served by a separate Ollama install; not bundled. |
+
 ## Vehicle tracking (`/api/v1/videos/vehicles/`, optional)
 | Component | Origin | License |
 |---|---|---|
