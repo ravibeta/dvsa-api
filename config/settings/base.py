@@ -346,6 +346,9 @@ DVSA_CHAT_QWEN_REFINE = os.environ.get("DVSA_CHAT_QWEN_REFINE", "true")
 DVSA_CHAT_QWEN_TIMEOUT_S = os.environ.get("DVSA_CHAT_QWEN_TIMEOUT_S", "45")
 DVSA_CHAT_QWEN_NUM_PREDICT = os.environ.get("DVSA_CHAT_QWEN_NUM_PREDICT", "512")
 DVSA_CHAT_QWEN_IMAGE_MAX_SIDE = os.environ.get("DVSA_CHAT_QWEN_IMAGE_MAX_SIDE", "1024")
+# Vehicle questions also get a summary of the video's vehicles_tracking.json (POST /videos/vehicles/).
+DVSA_CHAT_TRACKING = os.environ.get("DVSA_CHAT_TRACKING", "true")
+DVSA_CHAT_TRACKING_MAX_CHARS = os.environ.get("DVSA_CHAT_TRACKING_MAX_CHARS", "3000")
 # Prompt-injection safeguards for chat and baseline-test (core/azure/chat_guard.py): question
 # cleaning and length limit, StackOne Defender on the question (QUERY threshold) and on
 # retrieved text / tool results / the draft (DATA threshold), tool arguments pinned to the

@@ -169,13 +169,16 @@ def _mark_place_frames(account_id, video_id, place: str, hits: List[Dict[str, An
 
 
 def consolidate(question: str, hits: List[Dict[str, Any]], scene_text: Optional[str],
-                deadline: float, looks: Optional[List[str]] = None) -> Optional[str]:
+                deadline: float, looks: Optional[List[str]] = None,
+                tracking: Optional[str] = None) -> Optional[str]:
     from core.azure import agents  # noqa: PLC0415
 
-    # One unlabelled list: the 3D map's located object first, then the keyframe captions in flight
-    # order, then what the vision model saw in the top keyframe images (counting questions).
+    # One unlabelled list: the 3D map's located object first, then the video's vehicle tracking
+    # report (vehicle questions), then the keyframe captions in flight order, then what the
+    # vision model saw in the top keyframe images (counting questions).
     # Each item is screened on its own, so one injected caption doesn't drop the rest.
-    items = ([("scene", scene_text)] if scene_text else []) + [
+    items = ([("scene", scene_text)] if scene_text else []) + (
+        [("tracking", tracking)] if tracking else []) + [
         (f"keyframe:{h['frame']}", h["content"]) for h in hits] + [
         (f"look:{i}", text) for i, text in enumerate(looks or [])]
     facts = [text for _label, text in agents._guarded_sources(items) if text]

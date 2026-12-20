@@ -332,7 +332,7 @@ def test_search_down_uses_local_answer_with_scene_image(monkeypatch):
     monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x: [{"frame": "f3", "content": "pool", "t": 1.6}])
     seen = {}
 
-    def local_answer(q, hits, scene, deadline, looks=None):
+    def local_answer(q, hits, scene, deadline, looks=None, *_ids):
         seen["scene"], seen["looks"] = scene, looks
         return "LOCAL ANSWER"
 
@@ -453,3 +453,23 @@ def test_real_pgvector_roundtrip_is_scoped_to_account_and_video():
         finally:
             store.delete_video("test-a", "1")
             store.delete_video("test-b", "1")
+
+
+def test_consolidate_adds_the_tracking_report_after_the_map_answer():
+    seen = {}
+    hits = [{"frame": "frame_0120", "content": "Keyframe 120: a parking lot with cars.", "t": 95.2}]
+    report = "Vehicle tracking report for the whole video. Distinct track IDs: 17."
+    with mock.patch.object(answer, "_chat", side_effect=lambda p, **k: seen.setdefault("p", p)):
+        answer.consolidate("how many vehicles were tracked?", hits, "Cars are in keyframe 120.", 1e12,
+                           tracking=report)
+    p = seen["p"]
+    assert p.index("Cars are in keyframe 120.") < p.index("Distinct track IDs: 17") < p.index("Keyframe 120: a parking")
+
+
+def test_local_rag_answer_passes_the_videos_tracking_report(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(agents_mod, "_tracking_report", lambda q, a, v: f"report {a}/{v}")
+    monkeypatch.setattr(answer, "consolidate",
+                        lambda q, hits, scene, deadline, looks, tracking=None: seen.setdefault("t", tracking))
+    agents_mod._local_rag_answer("how many cars?", [{"frame": "f"}], None, 1e12, None, "5", "2")
+    assert seen["t"] == "report 5/2"

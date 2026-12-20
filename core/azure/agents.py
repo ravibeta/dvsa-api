@@ -396,14 +396,29 @@ def _local_rag_look(query_text, account_id, video_id, hits, deadline) -> list:
         return []
 
 
-def _local_rag_answer(query_text, hits, scene, deadline, looks=None) -> Optional[str]:
+def _local_rag_answer(query_text, hits, scene, deadline, looks=None,
+                      account_id=None, video_id=None) -> Optional[str]:
     try:
         from core.local_rag import answer  # noqa: PLC0415
 
         scene_text = scene.get("text") if scene else None
-        return answer.consolidate(query_text, hits, scene_text, deadline, looks)
+        return answer.consolidate(query_text, hits, scene_text, deadline, looks,
+                                  tracking=_tracking_report(query_text, account_id, video_id))
     except Exception as exc:  # noqa: BLE001
         logger.warning("local rag answer failed: %s", exc)
+        return None
+
+
+def _tracking_report(query_text, account_id, video_id) -> Optional[str]:
+    """The video's vehicle tracking summary for a vehicle question, or None."""
+    if not video_id:
+        return None
+    try:
+        from . import chat_tracking  # noqa: PLC0415
+
+        return chat_tracking.tracking_context(query_text, account_id, video_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("tracking report unavailable: %s", type(exc).__name__)
         return None
 
 
@@ -1024,7 +1039,8 @@ class FoundryAgents:
                 scene_future, deadline - _LOCAL_RAG_RESERVE_SECONDS if hits else deadline,
             ) or self._scene_overview(account_id, video_id)
             if hits:
-                text = _local_rag_answer(query_text, hits, answer, deadline, looks)
+                text = _local_rag_answer(query_text, hits, answer, deadline, looks,
+                                         account_id, video_id)
                 if text:
                     if media is not None and answer and answer.get("image_url"):
                         media["imageUrl"] = answer["image_url"]
