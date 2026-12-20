@@ -340,8 +340,19 @@ def test_search_down_uses_local_answer_with_scene_image(monkeypatch):
     monkeypatch.setattr(agents_mod, "_local_rag_look", lambda *x: ["Looking at the image of keyframe 3: 2 cars"])
     media = {}
     assert a.synthesize_from_chat_agent("is there a pool?", "1", "4", media=media) == "LOCAL ANSWER"
-    assert media == {"imageUrl": SCENE["image_url"]} and seen["scene"] == SCENE
+    assert media["imageUrl"] == SCENE["image_url"] and seen["scene"] == SCENE
     assert seen["looks"] == ["Looking at the image of keyframe 3: 2 cars"]
+    assert media.get("fromKeyframeImages") is True
+
+
+def test_search_down_without_looks_leaves_the_qwen_pass_on(monkeypatch):
+    a = _agents(monkeypatch)
+    monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x: [{"frame": "f3", "content": "pool", "t": 1.6}])
+    monkeypatch.setattr(agents_mod, "_local_rag_look", lambda *x: [])
+    monkeypatch.setattr(agents_mod, "_local_rag_answer", lambda *x: "LOCAL ANSWER")
+    media = {}
+    assert a.synthesize_from_chat_agent("is there a pool?", "1", "4", media=media) == "LOCAL ANSWER"
+    assert "fromKeyframeImages" not in media
 
 
 def test_search_down_keeps_scene_answer_when_local_has_nothing(monkeypatch):

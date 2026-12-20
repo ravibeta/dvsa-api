@@ -1028,6 +1028,9 @@ class FoundryAgents:
                 if text:
                     if media is not None and answer and answer.get("image_url"):
                         media["imageUrl"] = answer["image_url"]
+                    if media is not None and looks:
+                        # Counted in the keyframe images themselves; see chat_refine.refine().
+                        media["fromKeyframeImages"] = True
                     return text
             if not answer:
                 return (_SEARCH_DOWN_ASK_OBJECT_MESSAGE if self._has_scene_map(account_id, video_id)

@@ -161,9 +161,19 @@ def is_status_message(draft: str) -> bool:
 
 
 def refine(question: str, draft: str, account_id, video_id=None, image_url: Optional[str] = None,
-           config: Optional[AzureEnvironmentConfig] = None) -> Optional[str]:
-    """Qwen's answer to ``question`` grounded in ``draft`` and the images, or None to keep the draft."""
+           config: Optional[AzureEnvironmentConfig] = None,
+           from_keyframe_images: bool = False) -> Optional[str]:
+    """Qwen's answer to ``question`` grounded in ``draft`` and the images, or None to keep the draft.
+
+    ``from_keyframe_images``: the draft already rests on the vision model looking at the
+    question's keyframes (zoomed in on the place it asks about). This pass would only see the 3D
+    map image and the orthomosaic, where those details are too small or absent, so it keeps
+    the draft rather than overrule it.
+    """
     if not enabled() or not (draft or "").strip():
+        return None
+    if from_keyframe_images:
+        logger.info("chat refine: draft is from the keyframe images; keeping it")
         return None
     if is_status_message(draft):
         return None  # nothing to refine: Qwen would answer from the images alone and guess

@@ -143,6 +143,17 @@ def test_refine_keeps_status_notices_as_they_are():
 
 
 @ON
+def test_refine_keeps_a_draft_from_keyframe_images():
+    draft = "10 cars appear on the roof of the parking garage in keyframe 66, 52.0 s into the flight."
+    with patch("core.azure.qwen_ollama.ollama_available") as avail, \
+            patch("core.azure.qwen_ollama.run_ollama_qwen") as run:
+        assert chat_refine.refine("how many cars on the roof?", draft, 5, "3", config=CFG,
+                                  from_keyframe_images=True) is None
+    avail.assert_not_called()
+    run.assert_not_called()
+
+
+@ON
 def test_refine_rejects_numbers_not_in_the_draft():
     draft = "The garage first appears in keyframe 66, about 52 s into the flight."
     with patch("core.azure.qwen_ollama.ollama_available", return_value=True), \
@@ -166,12 +177,15 @@ def test_refine_off_by_setting_and_for_empty_draft():
 
 # ----- chat endpoint ---------------------------------------------------------
 class _Env:
-    def __init__(self, answer="Draft: a parking garage at keyframe 117.", image="https://sa/heat.png"):
-        self.answer, self.image = answer, image
+    def __init__(self, answer="Draft: a parking garage at keyframe 117.", image="https://sa/heat.png",
+                 from_keyframes=False):
+        self.answer, self.image, self.from_keyframes = answer, image, from_keyframes
 
     def ask(self, query, account_id, video_id=None, media=None):
         if self.image:
             media["imageUrl"] = self.image
+        if self.from_keyframes:
+            media["fromKeyframeImages"] = True
         return self.answer
 
 
@@ -202,7 +216,15 @@ class ChatEndpointRefine(TestCase):
         }
         args, kwargs = refine.call_args
         assert args == ("how far is the garage?", "Draft: a parking garage at keyframe 117.", "5")
-        assert kwargs == {"video_id": "3", "image_url": "https://sa/heat.png"}
+        assert kwargs == {"video_id": "3", "image_url": "https://sa/heat.png", "from_keyframe_images": False}
+
+    def test_tells_refine_when_the_answer_is_from_keyframe_images(self):
+        with patch("apps.videos.views.create_session_azure_environment",
+                   return_value=_Env(from_keyframes=True)), \
+                patch("core.azure.chat_refine.refine", return_value=None) as refine:
+            resp = self.client.put(self.url, self.body, format="json")
+        assert refine.call_args.kwargs["from_keyframe_images"] is True
+        assert "fromKeyframeImages" not in resp.json() and resp.json()["refinedBy"] == "none"
 
     def test_keeps_original_answer_when_not_refined(self):
         resp, _ = self._put(None)
