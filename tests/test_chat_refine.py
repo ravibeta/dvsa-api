@@ -128,6 +128,21 @@ def test_refine_skips_a_draft_that_carries_instructions():
 
 
 @ON
+def test_refine_keeps_status_notices_as_they_are():
+    from core.azure import agents
+
+    notices = (agents._SEARCH_DOWN_MESSAGE, agents._SEARCH_DOWN_NO_MAP_MESSAGE,
+               agents._SEARCH_DOWN_ASK_OBJECT_MESSAGE, agents._SCENE_STILL_RUNNING_MESSAGE,
+               "I could not get an answer to that question. Please try again.")
+    with patch("core.azure.qwen_ollama.ollama_available") as avail:
+        for notice in notices:
+            assert chat_refine.is_status_message(notice)
+            assert chat_refine.refine("is there a garage?", notice, 5, "3", config=CFG) is None
+    avail.assert_not_called()
+    assert not chat_refine.is_status_message("The garage first appears in keyframe 66.")
+
+
+@ON
 def test_refine_rejects_numbers_not_in_the_draft():
     draft = "The garage first appears in keyframe 66, about 52 s into the flight."
     with patch("core.azure.qwen_ollama.ollama_available", return_value=True), \

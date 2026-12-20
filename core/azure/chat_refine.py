@@ -146,11 +146,27 @@ def build_prompt(question: str, draft: str, labels: List[str], tag: Optional[str
     return PROMPT.format(question=data(question), draft=data(draft), image_notes=notes, tag=tag)
 
 
+def is_status_message(draft: str) -> bool:
+    """Whether ``draft`` is one of the chat's fixed "no answer" notices rather than an answer.
+
+    Those say search is down, the 3D map search is still running, or nothing was found (the
+    wording of core/azure/agents.py's notices and of FoundryAgents._plain_summary).
+    """
+    from . import agents  # noqa: PLC0415
+
+    text = (draft or "").strip()
+    starts = (agents._SEARCH_DOWN_MESSAGE, agents._SCENE_STILL_RUNNING_MESSAGE,
+              "I could not get an answer to that question.")
+    return any(text.startswith(s) for s in starts)
+
+
 def refine(question: str, draft: str, account_id, video_id=None, image_url: Optional[str] = None,
            config: Optional[AzureEnvironmentConfig] = None) -> Optional[str]:
     """Qwen's answer to ``question`` grounded in ``draft`` and the images, or None to keep the draft."""
     if not enabled() or not (draft or "").strip():
         return None
+    if is_status_message(draft):
+        return None  # nothing to refine: Qwen would answer from the images alone and guess
     if chat_guard.screen_text(draft, "draft_answer") is None:
         return None  # the draft carries instructions; don't hand it to another model
     config = config or AzureEnvironmentConfig.from_settings()
