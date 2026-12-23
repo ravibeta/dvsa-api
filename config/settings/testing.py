@@ -44,5 +44,9 @@ DVSA_CHAT_QWEN_REFINE = "false"
 # turn it on or patch the scan).
 DVSA_CHAT_GUARD_DEFENDER = "false"
 
+# No local pgvector index in tests (tests that need it patch the store).
+DVSA_LOCAL_RAG = "false"
+DVSA_PGVECTOR_URL = ""
+
 # WebSocket tests run against an in-process channel layer (no Redis).
 CHANNEL_LAYERS = {"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}}

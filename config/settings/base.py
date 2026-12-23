@@ -346,6 +346,9 @@ DVSA_CHAT_QWEN_REFINE = os.environ.get("DVSA_CHAT_QWEN_REFINE", "true")
 DVSA_CHAT_QWEN_TIMEOUT_S = os.environ.get("DVSA_CHAT_QWEN_TIMEOUT_S", "45")
 DVSA_CHAT_QWEN_NUM_PREDICT = os.environ.get("DVSA_CHAT_QWEN_NUM_PREDICT", "512")
 DVSA_CHAT_QWEN_IMAGE_MAX_SIDE = os.environ.get("DVSA_CHAT_QWEN_IMAGE_MAX_SIDE", "1024")
+# Vehicle questions also get a summary of the video's vehicles_tracking.json (POST /videos/vehicles/).
+DVSA_CHAT_TRACKING = os.environ.get("DVSA_CHAT_TRACKING", "true")
+DVSA_CHAT_TRACKING_MAX_CHARS = os.environ.get("DVSA_CHAT_TRACKING_MAX_CHARS", "3000")
 # Prompt-injection safeguards for chat and baseline-test (core/azure/chat_guard.py): question
 # cleaning and length limit, StackOne Defender on the question (QUERY threshold) and on
 # retrieved text / tool results / the draft (DATA threshold), tool arguments pinned to the
@@ -355,6 +358,21 @@ DVSA_CHAT_GUARD_DEFENDER = os.environ.get("DVSA_CHAT_GUARD_DEFENDER", "true")
 DVSA_CHAT_MAX_QUERY_CHARS = os.environ.get("DVSA_CHAT_MAX_QUERY_CHARS", "500")
 DVSA_CHAT_GUARD_QUERY_THRESHOLD = os.environ.get("DVSA_CHAT_GUARD_QUERY_THRESHOLD", "0.9")
 DVSA_CHAT_GUARD_DATA_THRESHOLD = os.environ.get("DVSA_CHAT_GUARD_DATA_THRESHOLD", "0.52")
+# Local stand-in for Azure search in chat when it is unreachable (core/local_rag): keyframes
+# captioned by the local vision model, embedded with a Hugging Face Hub model on CPU, stored in
+# pgvector (docker-compose.vggt.yml) and narrated by the local chat model. Off without a URL.
+DVSA_LOCAL_RAG = os.environ.get("DVSA_LOCAL_RAG", "true")
+DVSA_PGVECTOR_URL = os.environ.get("DVSA_PGVECTOR_URL", "")
+DVSA_LOCAL_RAG_CHAT_MODEL = os.environ.get("DVSA_LOCAL_RAG_CHAT_MODEL", "qwen2.5:7b-instruct")
+DVSA_LOCAL_RAG_CAPTION_MODEL = os.environ.get("DVSA_LOCAL_RAG_CAPTION_MODEL", "qwen2.5vl:7b")
+DVSA_LOCAL_RAG_EMBED_MODEL = os.environ.get("DVSA_LOCAL_RAG_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+DVSA_LOCAL_RAG_TOP_K = os.environ.get("DVSA_LOCAL_RAG_TOP_K", "6")
+DVSA_LOCAL_RAG_MIN_SCORE = os.environ.get("DVSA_LOCAL_RAG_MIN_SCORE", "0.5")
+DVSA_LOCAL_RAG_ANSWER_TIMEOUT_S = os.environ.get("DVSA_LOCAL_RAG_ANSWER_TIMEOUT_S", "45")
+# Counting questions: the top keyframes the captions point to are also shown to the vision model.
+DVSA_LOCAL_RAG_LOOK_FRAMES = os.environ.get("DVSA_LOCAL_RAG_LOOK_FRAMES", "3")
+DVSA_LOCAL_RAG_LOOK_MAX_SIDE = os.environ.get("DVSA_LOCAL_RAG_LOOK_MAX_SIDE", "1024")
+DVSA_LOCAL_RAG_LOOK_TIMEOUT_S = os.environ.get("DVSA_LOCAL_RAG_LOOK_TIMEOUT_S", "40")
 
 # Sample object/scene image URIs used by object-in-scene search.
 SAMPLE_OBJECT_URI = os.environ.get("SAMPLE_OBJECT_URI", "")

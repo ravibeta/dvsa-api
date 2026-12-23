@@ -462,7 +462,8 @@ class ChatAPIView(APIView):
 
             refined = chat_refine.refine(query_text, answer, account_id,
                                          video_id=str(video_id) if video_id else None,
-                                         image_url=media.get("imageUrl"))
+                                         image_url=media.get("imageUrl"),
+                                         from_keyframe_images=bool(media.get("fromKeyframeImages")))
         except Exception:  # noqa: BLE001
             logger.exception("chat refine failed; keeping the original answer")
         from core.azure.chat_guard import clean_answer

@@ -14,13 +14,36 @@
 #
 # Secrets: variables below are listed by NAME only. Compose copies each value from the shell that
 # runs it (unset names stay unset), so nothing secret is written to this file or the image.
+#
+# pgvector holds the local frame index the chat uses when Azure AI Search is unreachable
+# (core/local_rag). It listens on 127.0.0.1:5433 for a Windows-side run. Its password defaults to
+# a local-development value; set DVSA_PGVECTOR_PASSWORD in the launching shell to change it.
 services:
+  pgvector:
+    image: pgvector/pgvector:pg17
+    container_name: dvsa_pgvector
+    ports:
+      - "127.0.0.1:5433:5432"
+    environment:
+      POSTGRES_DB: dvsa_vectors
+      POSTGRES_USER: dvsa
+      POSTGRES_PASSWORD: ${DVSA_PGVECTOR_PASSWORD:-dvsa-local-dev}
+    volumes:
+      - dvsa-pgvector:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dvsa -d dvsa_vectors"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   api:
     build:
       context: .
       dockerfile: docker/vggt/Dockerfile
     image: dvsa-api-vggt:local
     container_name: dvsa_api_vggt
+    depends_on:
+      - pgvector   # started with the api; the chat falls back without it, so no health wait
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -52,6 +75,12 @@ services:
       DVSA_CHAT_MAX_QUERY_CHARS: ${DVSA_CHAT_MAX_QUERY_CHARS:-500}
       DVSA_CHAT_GUARD_QUERY_THRESHOLD: ${DVSA_CHAT_GUARD_QUERY_THRESHOLD:-0.9}
       DVSA_CHAT_GUARD_DATA_THRESHOLD: ${DVSA_CHAT_GUARD_DATA_THRESHOLD:-0.52}
+      # Local stand-in for Azure search when it is unreachable (core/local_rag).
+      DVSA_LOCAL_RAG: ${DVSA_LOCAL_RAG:-true}
+      DVSA_PGVECTOR_URL: postgresql://dvsa:${DVSA_PGVECTOR_PASSWORD:-dvsa-local-dev}@pgvector:5432/dvsa_vectors
+      DVSA_LOCAL_RAG_CHAT_MODEL: ${DVSA_LOCAL_RAG_CHAT_MODEL:-qwen2.5:7b-instruct}
+      DVSA_LOCAL_RAG_CAPTION_MODEL: ${DVSA_LOCAL_RAG_CAPTION_MODEL:-qwen2.5vl:7b}
+      DVSA_LOCAL_RAG_EMBED_MODEL: ${DVSA_LOCAL_RAG_EMBED_MODEL:-BAAI/bge-small-en-v1.5}
       # Pass-through (value taken from the launching shell):
       SECRET_KEY:
       JWT_SECRET_KEY:
@@ -152,6 +181,7 @@ services:
       DVSA_WEBHOOK_ALLOW_INSECURE_LOCALHOST:
 
 volumes:
+  dvsa-pgvector:
   dvsa-cache:
   dvsa-odm-work:
     name: dvsa-odm-work

@@ -92,3 +92,8 @@ django-stubs==5.2.0
 # Development Tools
 django-debug-toolbar==4.4.6
 ipython==9.2.0
+
+# Local chat retrieval when Azure search is unreachable (core/local_rag): downloads the
+# embedding model from the Hugging Face Hub and runs it with onnxruntime (pulled in above).
+huggingface-hub>=0.25.0
+onnxruntime>=1.17

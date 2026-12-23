@@ -72,7 +72,8 @@ _PHRASE_STOPWORDS = {
 # ("building with circular roof structure", "parking garage with cars on rooftop"), and CLIP
 # matches the whole description better than its head noun.
 _PHRASE_BOUNDARY = re.compile(
-    r"\s(?:across|over|under|along|near|next|beside|by|in|at|from|to|of|between|behind)\s")
+    r"\s(?:across|over|under|along|near|next|beside|by|in|at|from|to|of|between|behind|"
+    r"and\s+(?:what|where|when|which|who|how|is|are|was|were|does|do|can))\s")
 # Kept inside a phrase (dropped only at its ends).
 _PHRASE_CONNECTORS = {"with", "on"}
 # "how many buildings are encountered": the counted object ends at the first verb or place word.
@@ -149,8 +150,8 @@ def _heuristic_phrase(query_text: str) -> Optional[str]:
     if count:
         head = _COUNT_END.split(" " + count.group(1) + " ")[0]
     else:
-        m = re.search(r"\b(?:is|are|was|were|find|see|show|locate|of)\s+(?:(?:me|us)\s+)?(?:the|a|an|any)\s+(.+)",
-                      text)
+        m = re.search(r"\b(?:is|are|was|were|find|see|show|locate|of)\s+(?:(?:me|us|there)\s+)?"
+                      r"(?:the|a|an|any)\s+(.+)", text)
         if m:
             head = _PHRASE_BOUNDARY.split(" " + m.group(1) + " ")[0]
         elif (text and len(text.split()) <= _BARE_TERM_MAX_WORDS and "?" not in (query_text or "")
@@ -356,6 +357,69 @@ def _account_video_context(account_id: Optional[str], video_id: Optional[str]) -
     """The ``[Context: ...]`` line every team member's prompt is prefixed
     with, so it knows which account/video to scope its tools/search to."""
     return f"[Context: account_id={account_id}, video_id={video_id}]"
+
+
+# Time kept back from the 3D map search for the local consolidation (a model switch plus writing).
+_LOCAL_RAG_RESERVE_SECONDS = 30
+
+
+def _local_rag_hits(query_text, account_id, video_id, deadline) -> list:
+    """Retrieved keyframes from the local index, or ``[]``; starts indexing a video that has none."""
+    try:
+        from core import local_rag  # noqa: PLC0415
+
+        if not local_rag.enabled():
+            return []
+        from core.local_rag import answer, indexer  # noqa: PLC0415
+
+        status = indexer.index_status(account_id, video_id)
+        if status == indexer.MISSING:
+            if indexer.get_state(account_id, video_id).get("state") != indexer.RUNNING:
+                indexer.start(account_id, video_id)
+            return []
+        if status != indexer.READY:
+            return []
+        return answer.gather(query_text, account_id, video_id, deadline)
+    except Exception as exc:  # noqa: BLE001 - the 3D map answer still stands
+        logger.warning("local rag unavailable: %s", exc)
+        return []
+
+
+def _local_rag_look(query_text, account_id, video_id, hits, deadline) -> list:
+    try:
+        from core.local_rag import look  # noqa: PLC0415
+
+        return look.look(query_text, account_id, video_id, hits, deadline,
+                         reserve=_LOCAL_RAG_RESERVE_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("local rag look unavailable: %s", exc)
+        return []
+
+
+def _local_rag_answer(query_text, hits, scene, deadline, looks=None,
+                      account_id=None, video_id=None) -> Optional[str]:
+    try:
+        from core.local_rag import answer  # noqa: PLC0415
+
+        scene_text = scene.get("text") if scene else None
+        return answer.consolidate(query_text, hits, scene_text, deadline, looks,
+                                  tracking=_tracking_report(query_text, account_id, video_id))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("local rag answer failed: %s", exc)
+        return None
+
+
+def _tracking_report(query_text, account_id, video_id) -> Optional[str]:
+    """The video's vehicle tracking summary for a vehicle question, or None."""
+    if not video_id:
+        return None
+    try:
+        from . import chat_tracking  # noqa: PLC0415
+
+        return chat_tracking.tracking_context(query_text, account_id, video_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("tracking report unavailable: %s", type(exc).__name__)
+        return None
 
 
 def _guarded_sources(sources):
@@ -964,9 +1028,26 @@ class FoundryAgents:
             # else an accurate (service-agnostic) message.
             if not use_scene:  # no video, or 3D reconstruction is not enabled on this deployment
                 return _SEARCH_DOWN_MESSAGE
+            scene_future = _SCENE_POOL.submit(self._run_scene_in_thread, query_text, account_id,
+                                              video_id, deadline)
+            # Local stand-in for the search team (core/local_rag): keyframe captions in pgvector,
+            # searched while the 3D map runs, then narrated with the 3D map answer.
+            hits = _local_rag_hits(query_text, account_id, video_id, deadline)
+            # Counting questions: the vision model also looks at the top keyframes found above.
+            looks = _local_rag_look(query_text, account_id, video_id, hits, deadline) if hits else []
             answer = self._collect_scene(
-                _SCENE_POOL.submit(self._run_scene_in_thread, query_text, account_id, video_id, deadline),
-                deadline) or self._scene_overview(account_id, video_id)
+                scene_future, deadline - _LOCAL_RAG_RESERVE_SECONDS if hits else deadline,
+            ) or self._scene_overview(account_id, video_id)
+            if hits:
+                text = _local_rag_answer(query_text, hits, answer, deadline, looks,
+                                         account_id, video_id)
+                if text:
+                    if media is not None and answer and answer.get("image_url"):
+                        media["imageUrl"] = answer["image_url"]
+                    if media is not None and looks:
+                        # Counted in the keyframe images themselves; see chat_refine.refine().
+                        media["fromKeyframeImages"] = True
+                    return text
             if not answer:
                 return (_SEARCH_DOWN_ASK_OBJECT_MESSAGE if self._has_scene_map(account_id, video_id)
                         else _SEARCH_DOWN_NO_MAP_MESSAGE)
