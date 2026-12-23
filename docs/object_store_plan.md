@@ -1,0 +1,362 @@
+# Object store plan: closing the BriefCam gaps
+
+Sources, both in the workspace root:
+
+- **`BriefCam4DVSA-API.pdf`** ("What BriefCam Knows That DVSA-API Doesn't Yet", 19 Dec 2026): nine gaps and the order to close them in.
+- **`BriefCamQueries4DVSA-API.pdf`**: 97 questions BriefCam answers on recorded video. Queries 1–18 come from documented customer cases; 19–97 are normalized examples or research extensions.
+
+The essay's advice is to build in order, one additive pull request per step, because almost every feature reads from one foundation: **a store of every tracked object, with ground coordinates, that a query can filter**. This document plans the first PR in detail and the later ones in outline. The owner's decisions on scope are recorded in §5. Section 4 then checks the plan against the 97 queries.
+
+---
+
+## 1. What exists today (main at `b605bad`)
+
+| Piece | Where | Relevance |
+|---|---|---|
+| Camera-motion compensation | `core/vehicles/motion.py`, `H_cur_to_ref` per frame | Ground-relative positions in first-frame coordinates; computed, then thrown away |
+| Vehicle tracks | `core/vehicles/pipeline.py` → `vehicles_tracking.json` | Per-track class, times, state durations, speeds, `trajectory_ref_px` at `trajectory_hz`. No boxes, no colours, no query |
+| Moving / stationary | `core/vehicles/activity.py` | Per-frame state per track, with hysteresis |
+| Detector classes | `core/vehicles/detector.py`, `DetectorConfig.classes` | Vehicles only by default; configurable (COCO also has `person`, `boat`) |
+| Dominant colours | `apps/analytics/routines/histograms.py`, `dominant_colors()` | From PR #1 |
+| Image registration | ORB + RANSAC in `core/azure/survey_corners.py`, `synth_screen.py`, the orthomosaic choice (#43/#44) | Reusable to place keyframes on the orthomosaic |
+| Geometry | `shapely==2.1.1` in `requirements/base.txt` | Polygons, lines, Fréchet/Hausdorff distance |
+| Vectors | pgvector service in `docker-compose.vggt.yml` (#47) | For appearance embeddings later |
+| Alert delivery | `apps/notifications/events.py`, `alert.detection_triggered`; signed webhooks + WebSocket (#34) | Nothing fires it yet |
+| Chat over tracks | `core/azure/chat_tracking.py` (#47) | Summarizes the JSON report for Qwen |
+
+The dev and test databases are SQLite, so filters are written in the Django ORM plus Python and shapely, not PostGIS.
+
+---
+
+## 2. This PR: the object store, scene filters and heatmaps (essay §1–§3)
+
+Branch `feat/object-store`. By the owner's decision, the essay's first two steps (the object store, then scene filters and heatmaps) ship together as one PR.
+
+### 2.1 Models
+
+The new migration goes in `apps/videos/migrations/` and only adds tables.
+
+**`ObjectTrack`**: one row per tracked object per video.
+
+| Field | Notes |
+|---|---|
+| `account_id`, `video` (FK `VideoEntity`, nullable), `upload` (FK `Video`, nullable), `source` (`vehicles` or `sort`), `track_no` | Exactly one of `video` / `upload` is set (check constraint). Unique on `(video, upload, source, track_no)` |
+| `object_class` | `car`, `truck`, `bus`, `motorcycle`, `bicycle` (later `person`, `boat`) |
+| `first_t`, `last_t`, `duration_s` | Seconds into the video |
+| `recorded_at` | Absolute start time of the flight, from the flight record when present, else the upload time. Needed for "in the days before" and "earliest / latest appearance" |
+| `dominant_state` and `moving_s`, `stationary_s` | From `activity.py` |
+| `longest_stop_s`, `stops` (JSON list of `[start, end]`) | Stationary segments, for dwell queries (Q29, Q56) |
+| `heading_deg`, `net_displacement_bl`, `path_length_bl` | Mean direction of travel on the ground, for direction queries (Q31, Q36, Q94) |
+| `size_bl_px`, `size_m` (nullable) | Body length in reference pixels; metres once altitude is known (Q47) |
+| `mean_speed_bl_s`, `max_speed_bl_s` (+ `_m_s`, nullable) | For speed ranking (Q32, Q33) |
+| `colors` (JSON: top-3 hex + share), `color_name` | Coarse named colour ("red", "white"...) from the clearest crop |
+| `thumbnail_blob` | `{acct}/images/{vid}/vehicles/thumbs/track_NNN.jpg` |
+| `ref_bbox`, `map_bbox` (min/max x/y) | Fast rectangular prefilter for area queries |
+| `quality` (JSON) | Observed fraction, interruptions, mean confidence, `map_registered`, `ground_compensated` |
+
+**`TrackPoint`**: one row per sighting at the processed frame rate.
+
+| Field | Notes |
+|---|---|
+| `track` (FK), `t` | Indexed `(track, t)` |
+| `box` | `x1, y1, x2, y2` in the frame |
+| `ref_x`, `ref_y` | Ground position in first-frame coordinates (always present; frame pixels for `sort` tracks, see §2.3) |
+| `map_x`, `map_y` (nullable) | Position on the stored orthomosaic, when the frame could be registered |
+| `state` | `MOVING`, `STATIONARY` or `UNKNOWN` at that moment |
+| `speed_bl_s` (nullable) | |
+
+### 2.2 Vehicle pipeline writes the store
+
+These changes add to `core/vehicles/pipeline.py`; the JSON report and the MP4 stay exactly as they are.
+
+- Keep each sighting's frame box, ground point, state and speed while tracking, instead of discarding them.
+- Per track, crop the clearest sighting (largest, most confident box, away from the frame edge):
+  - Run `dominant_colors()` on the crop to get `colors` and `color_name`.
+  - Upload the crop as the thumbnail.
+- Derive stops, heading, path length and size from the ground points.
+- A new `apps/videos/object_store.py` writes the tracks and points in bulk after a run finishes. A re-run replaces that video's rows.
+
+### 2.3 The generic tracker writes the store too
+
+The SORT tracker (`apps/analytics/routines/tracking.py`, #24) runs as the `trajectory_reconstruction` routine inside an `Analysis`, which belongs to the older `Video` upload model (owned by a user), not to an account's `VideoEntity`. So:
+
+- After `run_video_analysis` saves its results, if `trajectory_reconstruction` ran, `apps/videos/object_store.py` writes its trajectories with `source="sort"` and `upload=analysis.video`. A re-run replaces that upload's `sort` rows. A failure to write is logged and never fails the analysis.
+- Class comes from the routine's `label` (`object` when it ran on colour segmentation).
+- The SORT tracker has no camera-motion compensation, so its `ref_x`, `ref_y` are frame pixels, and the track has `quality.ground_compensated = false`. Heading, stops and area filters are still computed, and responses flag that the positions move with the camera. No orthomosaic registration for uploads.
+- Stops come from its `is_stationary` gate per segment; colours and thumbnails from the clearest box, as for vehicles, stored under `uploads/{upload_id}/objects/thumbs/`.
+- `/objects/` accepts `upload_id` (owner must be the requesting user) as an alternative to `account_id`.
+
+### 2.4 Placing points on the orthomosaic
+
+A new module, `core/objects/georef.py`:
+
+- Match keyframes to the stored orthomosaic (ODM `orthomosaic.jpg`, else the VGGT top-down map) with ORB + RANSAC. Combined with `H_cur_to_ref`, that gives `map_x`, `map_y` for every point.
+- If there is no orthomosaic or the match fails, `map_*` stays empty and `quality.map_registered = false`. Anything that answers on the map then says its positions are approximate rather than guessing.
+- Metres need the drone's altitude, or the ground sample distance of a GPS-placed orthomosaic (#45). Until one is available, the `_m` fields stay empty.
+
+### 2.5 Scene filters (essay §2)
+
+A new module, `core/objects/scene.py`, evaluates shapely predicates over each track's `TrackPoint` positions: map positions when the track is registered, otherwise `ref` positions, and the response says which.
+
+**`Zone`** model: `account_id` (or `upload`), optional `video`, `name`, `kind` (`polygon` or `line`), `coords` (JSON list of points), `space` (`map` or `ref`). CRUD at `/api/v1/videos/zones/`. A query can name a saved zone or pass coordinates inline.
+
+New `/objects/` parameters (each takes a zone id or inline coordinates):
+
+| Parameter | Meaning | Queries |
+|---|---|---|
+| `enters` | Has a point inside the polygon (`bbox` remains as a cheap prefilter) | 10, 34 |
+| `avoids` | Has no point inside the polygon | 35 |
+| `in_area` + `t_from`/`t_to` | Inside the polygon during the interval | 40 |
+| `crosses` + `direction` (`left_to_right`, `right_to_left`, `any`) | The path segment crosses the line, with the side change giving direction | 36, 94 |
+| `dwell_in` + `min_dwell`/`max_dwell` | Seconds spent inside the polygon | 37, 62, 64 |
+| `sequence` | Comma-separated zones entered in this order | 39 |
+| `turn` (`left`, `right`, `left_then_right`, …) | Signed heading changes over 45° along the smoothed path | 30 |
+| `similar_path_to` + `max_frechet` | Discrete Fréchet distance to another track's path | 38 |
+
+`/objects/stats/` takes the same parameters, so "count over time inside an area" is `?in_area=Z&group_by=minute` (Q62, Q67, Q68, Q70, Q71).
+
+Filters that need points run in Python after the database prefilters (class, colour, time, `bbox`); results are capped per request and the response says when the cap was hit.
+
+### 2.6 Heatmaps (essay §3)
+
+`GET /api/v1/videos/objects/heatmap/?kind=activity|dwell|paths` with the same filters as `/objects/`:
+
+- **activity**: count of sightings per grid cell;
+- **dwell**: stationary seconds per cell;
+- **paths**: tracks drawn as polylines and accumulated, so common paths stand out.
+
+The grid matches the orthomosaic (or the first frame for unregistered tracks), at `cell` pixels (default 16). The response holds the grid as a small JSON array and a colour PNG uploaded to `{acct}/images/{vid}/objects/heatmap_{kind}.png` with a read-SAS URL, ready to lay over the orthomosaic. Across all of an account's flights it is only produced when they share a registered orthomosaic (otherwise that's PR 6, sites). The heatmap of change between revisits is also PR 6.
+
+### 2.7 Endpoints
+
+All endpoints use `IsAuthenticated` and `IsAccountOwner`; for `upload_id`, the upload's owner must be the requesting user.
+
+**`GET /api/v1/videos/objects/`**: filters tracks.
+
+| Parameter | Meaning |
+|---|---|
+| `account_id` or `upload_id` (one required) | |
+| `video_id` | One flight, or omit it to search all of the account's flights (the drone equivalent of "across cameras") |
+| `class`, `color` | Comma-separated |
+| `state` | Dominant state |
+| `min_speed`, `max_speed` | Body lengths per second, or m/s when known |
+| `min_duration` | Seconds |
+| `min_stop`, `max_stop` | Longest stop, seconds |
+| `heading`, `heading_tol` | Degrees on the map |
+| `min_size`, `max_size` | |
+| `t_from`, `t_to` | Seconds into the video |
+| `recorded_from`, `recorded_to` | Dates |
+| `bbox` | Rectangle on the map (`ref` when unregistered) |
+| `ordering` | `speed`, `-speed`, `duration`, `first_t`, `recorded_at`... |
+| `include=points` | Adds the sightings |
+
+The response is paginated tracks with a read-SAS thumbnail URL.
+
+**`GET /api/v1/videos/objects/stats/`**: the same filters plus `group_by=class|color|state|video|minute`. It returns counts, totals and peak simultaneous, for "which categories appear most often" (Q72) and "how does activity change over time" (Q73).
+
+### 2.8 Chat
+
+`chat_tracking.tracking_context()` reads the store when it has rows, and falls back to the JSON otherwise.
+
+- A vehicle question is first turned into filters, by keyword rules with the instruct model as a fallback. For example, "how many red trucks were stationary?" becomes `class=truck&color=red&state=stationary`.
+- The exact count from the database is passed to Qwen as a fact, with the "model estimates" caveat.
+
+### 2.9 Tests
+
+All tests run offline, with the detector, blob storage and orthomosaic mocked:
+
+- the models and the migration;
+- writing the store from a synthetic pipeline run (stops, heading, size, colours);
+- placing points on the map with a known transform, and the fallback when the match fails;
+- the SORT tracker's results written for an upload, and its `ground_compensated = false` flag;
+- every filter and ordering on `/objects/`, and the `/objects/stats/` grouping;
+- each scene predicate on synthetic paths (enters, avoids, crosses in both directions, dwell, sequence, turn, Fréchet), with map and `ref` spaces;
+- zone CRUD;
+- heatmap grids for each kind;
+- owner isolation (accounts and uploads);
+- the chat context reading from the store.
+
+Then the full suite, and a live check:
+
+- re-run `/vehicles` on account 5 / video 2 so the store fills (there is no backfill);
+- query `/objects/?class=truck&state=stationary&ordering=-duration`;
+- draw a zone on its orthomosaic and query `enters`, `crosses` and `dwell_in`; fetch each heatmap kind;
+- ask the chat a filtered question.
+
+### 2.10 Not in this PR
+
+- A console panel (zone drawing and heatmap overlay come in a dvsa-platform PR).
+- Backfill of videos tracked before this PR: they fill the store when `/vehicles` runs again.
+- People and other classes.
+- Live alerts on zones (PR 5).
+- Colour accuracy: colours come from a small nadir crop and will be rough, and the PR description will say so.
+
+---
+
+## 3. Later PRs
+
+The numbering follows the essay's order. PR 2 is now part of PR 1. PRs 7, 9 and 11 are additions that came out of the query check in §4. PR 8 is the essay's "Cases and evidence" (§8), which its "Where to start" list leaves out.
+
+| PR | Scope | Main queries it adds |
+|---|---|---|
+| ~~2. Scene filters and heatmaps~~ | Folded into PR 1 (§2.5, §2.6) | |
+| **3. Synopsis on the orthomosaic** | `PUT /videos/synopsis/`, a background job: object tubes warped onto the orthomosaic, greedy packing in time, rendered to MP4 with each object's original time printed. Takes the `/objects/` filters. Every tube keeps a link back to its source time range | 18, 82 |
+| **4. Appearance** | DINOv2 embeddings of the clearest crops, stored in pgvector. Rejoin broken tracks within a video. `POST /videos/objects/similar/` takes a track or an uploaded crop and searches all of the account's flights. **Attributes from Qwen2.5-VL on the thumbnails**: body type (van, pickup, SUV, box truck), what it carries or tows (boat, trailer, tyres, furniture) | 1, 3, 5, 6, 25, 27, 42, 44, 48, 49, 76–80, 84, 86 |
+| **5. Rules and alerts** | A saved `/objects/` query plus a condition (count, dwell, crossing). Evaluated when a job finishes writing tracks; fires `alert.detection_triggered` through the existing webhooks. Live RTMP/SRT windows come afterwards | 88, 91, 93–97 |
+| **6. Sites and revisits** | A `Site` groups flights over the same ground, and each flight's orthomosaic is registered to the site's first. Aggregates per site over time, a change layer (difference of two registered orthomosaics), and unusual-increase detection against the site's history | 9, 13 (partly), 17, 69, 73–75 |
+| **7. Interactions** (new) | Pairwise trajectory analysis on the map: closest approach, separation decreasing over time, crossing paths, following, converging, opposite directions, stopping abruptly near another object. Measures in metres only when scale is known; otherwise relative, with that stated. No collision-risk claims (the queries document notes BriefCam doesn't make them either) | 51–60 |
+| **8. Cases and evidence** (essay §8) | A `Case` holding video IDs, track IDs and notes; clip export before and after an event; a PDF of thumbnails, times, positions and map crops. Chat can add to the open case | 14, 81, 85, 87 |
+| **9. People and other classes** (new) | Optional detector classes `person` and `boat`, with the same store and filters. Class, position, dwell and counts only: at survey height a person is a few pixels wide, so no clothing or carried-object attributes | 8, 11, 15, 37, 53, 61, 65, 66, 89, 92 |
+| **10. Queues and GPU workers** | Separate Celery queues (CPU, GPU, render, light) and splitting long videos into chunks | (scale, not queries) |
+| **11. Query benchmark** (new) | The 97 queries as an evaluation set (`tests/benchmarks/briefcam_queries.yaml`): each one with the endpoint or chat call that answers it, the evidence required and pass criteria, run against sample flights. This is the document's closing recommendation | all supported |
+
+---
+
+## 4. Coverage check against the 97 BriefCam queries
+
+Key:
+
+- **PR1** means this PR (object store, scene filters and heatmaps) answers the query.
+- **PR n** means a later PR from §3 answers it.
+- **Partial** means a coarse answer only, with the limit stated after it.
+- **No** means not planned, with the reason.
+
+"Camera" in the queries maps to "flight" in dvsa-api, since each flight is one recording of an account.
+
+### 4.1 Documented customer investigations (1–18)
+
+| # | Query (short) | Plan | Notes |
+|---|---|---|---|
+| 1 | Van matching a description near a bus stop | PR4 + PR1 area | "Van" needs body-type attributes; "near" needs an area on the map |
+| 2 | Licence plate of the vehicle | **No** | The essay says not to copy plate reading: plates are a few pixels wide from a nadir drone |
+| 3 | Similar vehicles in the days before | PR4 (+ PR1 `recorded_from/to`) | Search across the account's earlier flights |
+| 4 | Driver of a vehicle in earlier recordings | **No** | Identifies a person; not feasible or appropriate from the air |
+| 5 | Vehicles carrying discarded furniture to a dumping site | PR4 + PR1 area | Cargo attribute from Qwen-VL; Partial (cargo is often hidden) |
+| 6 | Trucks towing boats or carrying tyres | PR1 (truck) + PR4 | Towing and carrying are VLM attributes |
+| 7 | Traveller in a blue jacket | **No** | Clothing isn't visible at survey height |
+| 8 | Person entering a restricted area | PR9 + PR1 area / PR5 | Whether it was authorized can't be seen |
+| 9 | Rental cars returned per vendor | **PR1** (+ PR6) | One labelled area per vendor; entries counted |
+| 10 | Vehicles that entered a parking lot | **PR1** | `enters` a drawn polygon |
+| 11 | Passenger-flow bottlenecks | PR9 + PR1 heatmap | Dwell heatmap of people |
+| 12 | Find a visitor separated from a companion | **No** | Identifies a person |
+| 13 | Evidence for a lost-property report | Partial (PR6) | Change layer between revisits; objects left during one flight aren't tracked |
+| 14 | Footage of a construction mishap | Partial today + PR8 | Chat, captions and the 3D map find the place; cases collect the evidence |
+| 15 | Which ferry landing is congested | PR9 (boat) + PR1 area | Counts and dwell per area |
+| 16 | People or vehicles across many cameras | PR1 (vehicles, all flights) + PR4; people PR9 | |
+| 17 | Locations with repeated activity | PR1 (Partial) + PR6 | Heatmaps within a flight now; across revisits in PR6 |
+| 18 | Objects matching criteria across a camera network | **PR1** (+ PR3 synopsis) | Class, colour, state, speed and time across all flights |
+
+### 4.2 Licence plates and vehicle history (19–28)
+
+| # | Plan | Notes |
+|---|---|---|
+| 19–24 | **No** | Plate reading (exact, wildcard, fuzzy, which camera, when, watchlist). Out of scope per the essay |
+| 25 | PR4 | Same vehicle in other flights by appearance |
+| 26 | **PR1** | `t_from/t_to` + `include=points` |
+| 27 | PR4 + PR1 | Earlier sightings, ordered by `recorded_at` |
+| 28 | PR1 colour + coarse type; PR4 body type | Make and model: **No** (not resolvable from above) |
+
+### 4.3 Movement, paths and dwell (29–40)
+
+BriefCam's area and line filters work on image-space boxes. On a moving drone those are not the same place from one frame to the next, so dvsa-api uses ground and map coordinates for all of these.
+
+| # | Query (short) | Plan |
+|---|---|---|
+| 29 | Stopped for 5–10 s | **PR1** (`min_stop`/`max_stop`) |
+| 30 | Moved left, then turned right | **PR1** (`turn`) |
+| 31 | Travelling in a given direction | **PR1** (`heading`) |
+| 32 | Faster than others | **PR1** (`ordering=-speed`) |
+| 33 | Slowest vehicles | **PR1** (`ordering=speed`) |
+| 34 | Entered a region | **PR1** (`enters`) |
+| 35 | Avoided a region | **PR1** (`avoids`) |
+| 36 | Crossed a line in a direction | **PR1** (`crosses` + `direction`) |
+| 37 | People inside an area for a duration | PR1 `dwell_in` + PR9 (people) |
+| 38 | Followed about the same path | **PR1** (`similar_path_to`) |
+| 39 | Passed through a sequence of regions | **PR1** (`sequence`) |
+| 40 | In a region during an interval | **PR1** (`in_area` + time) |
+
+### 4.4 Appearance and similarity (41–50)
+
+| # | Plan | Notes |
+|---|---|---|
+| 41, 43, 45 | **No** | Clothing and carried items on people: too small from the air |
+| 42, 44, 48, 49 | PR4 | Similar vehicle, from another flight, or from an uploaded reference image |
+| 46 | **PR1** | Type + colour (colour is coarse) |
+| 47 | **PR1** | `min_size`/`max_size` (body-length pixels; metres when scale is known) |
+| 50 | **PR1** (+ PR4) | Filters combine |
+
+### 4.5 Interactions and hazards (51–60)
+
+| # | Plan | Notes |
+|---|---|---|
+| 51, 52, 54–57, 59, 60 | PR7 | Pairwise trajectories on the map |
+| 53 | PR7 + PR9 | Needs people |
+| 58 | PR7, Partial | Near-misses only, as closest approach; no collision-risk estimate, and metres only with known scale |
+
+### 4.6 Operational analytics (61–75)
+
+| # | Plan |
+|---|---|
+| 61, 65, 66 | PR9 + PR1 areas (66 also PR6) |
+| 62, 64, 67, 68, 70, 71 | **PR1** (`dwell_in`, `in_area` + `group_by=minute`) |
+| 63 | **PR1** (activity heatmap) |
+| 69, 74, 75 | PR6 |
+| 72 | **PR1** (`/objects/stats/?group_by=class`) |
+| 73 | **PR1** within a flight (`group_by=minute`); PR6 across flights |
+
+### 4.7 Multi-camera and historical investigation (76–87)
+
+| # | Plan |
+|---|---|
+| 76, 79, 80, 84, 86 | PR4 (+ PR1 points and `recorded_at`) |
+| 77, 78 | PR4 + PR1 (`ordering=recorded_at`) |
+| 81, 85, 87 | PR8 |
+| 82 | PR3 (each synopsis tube links to its source clip) |
+| 83 | **PR1** |
+
+### 4.8 Monitoring and events (88–97)
+
+All of these are evaluated after the flight first (PR5); live windows come later.
+
+| # | Plan | Notes |
+|---|---|---|
+| 88, 95 | PR1 areas + PR5 | |
+| 89, 92 | PR9 + PR5 | |
+| 90 | **No** (plates); Partial via PR4 + PR5 | An appearance watchlist, not a plate watchlist |
+| 91, 96 | PR1 areas + PR5 | |
+| 93, 97 | PR1 filters + PR5 | |
+| 94 | PR1 `heading`/`crosses` + PR5 | |
+
+### 4.9 Summary
+
+| | Queries | Count |
+|---|---|---|
+| Answered by **PR1** (fully, or as the main piece) | 9, 10, 18, 26, 29–36, 38–40, 46, 47, 50, 62–64, 67, 68, 70–73, 83 | 28 |
+| Partly by PR1 (coarse type, one flight only) | 16, 17, 28 | 3 |
+| By later PRs (3–9), some only partly (5, 13, 14, 58, 90) | the remaining queries | 53 |
+| **Not planned** (plates, identifying people, clothing; confirmed by the owner) | 2, 4, 7, 12, 19–24, 41, 43, 45 | 13 |
+
+Make and model (Q28) are also not planned; Q28 is counted under PR1 for its colour and type part. Many of the 53 later queries also use PR1's areas and filters, with a later PR adding the missing piece (people, appearance, alerts).
+
+### 4.10 What the check changed in PR1
+
+The first draft of the plan, written from the essay alone, lacked fields that cheap, common queries need. They are now in §2:
+
+- **Stops** (`longest_stop_s`, `stops`) for dwell filters: Q29, Q56.
+- **Heading** for direction filters: Q31, Q36, Q94.
+- **Size filter**: Q47.
+- **Ordering** by speed and duration: Q32, Q33.
+- **`recorded_at`**, for questions across days and flights: Q3, Q27, Q77, Q78.
+- **`/objects/stats/`**: Q72, Q73.
+- **Turn pattern and path similarity** among the scene filters: Q30, Q38.
+
+It also added three PRs the essay doesn't list: **interactions** (PR7), **people and boats** (PR9) and the **query benchmark** (PR11). And it put **cases** (PR8), which the essay describes but leaves out of its order, back in the sequence.
+
+---
+
+## 5. Decisions (owner, 23 Dec 2026)
+
+1. **Backfill:** not in PR1. Videos already tracked fill the store when `/vehicles` runs again.
+2. **Generic tracker:** the SORT tracker also writes to the store (§2.3).
+3. **PR1 scope:** scene filters and heatmaps (the essay's step 2) are folded into PR1 (§2.5, §2.6).
+4. **Not planned:** licence plates, identifying people and clothing stay out, as the essay recommends.
