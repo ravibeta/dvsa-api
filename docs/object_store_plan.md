@@ -43,7 +43,7 @@ The new migration goes in `apps/videos/migrations/` and only adds tables.
 | `account_id`, `video` (FK `VideoEntity`, nullable), `upload` (FK `Video`, nullable), `source` (`vehicles` or `sort`), `track_no` | Exactly one of `video` / `upload` is set (check constraint). Unique on `(video, upload, source, track_no)` |
 | `object_class` | `car`, `truck`, `bus`, `motorcycle`, `bicycle` (later `person`, `boat`) |
 | `first_t`, `last_t`, `duration_s` | Seconds into the video |
-| `recorded_at` | Absolute start time of the flight, from the flight record when present, else the upload time. Needed for "in the days before" and "earliest / latest appearance" |
+| `recorded_at` | Absolute start time of the recording, from the video's `creation_time` tag (drones write it) when present, else the upload time. The flight record has no absolute clock. Needed for "in the days before" and "earliest / latest appearance" |
 | `dominant_state` and `moving_s`, `stationary_s` | From `activity.py` |
 | `longest_stop_s`, `stops` (JSON list of `[start, end]`) | Stationary segments, for dwell queries (Q29, Q56) |
 | `heading_deg`, `net_displacement_bl`, `path_length_bl` | Mean direction of travel on the ground, for direction queries (Q31, Q36, Q94) |
@@ -74,7 +74,7 @@ These changes add to `core/vehicles/pipeline.py`; the JSON report and the MP4 st
   - Run `dominant_colors()` on the crop to get `colors` and `color_name`.
   - Upload the crop as the thumbnail.
 - Derive stops, heading, path length and size from the ground points.
-- A new `apps/videos/object_store.py` writes the tracks and points in bulk after a run finishes. A re-run replaces that video's rows.
+- A new `apps/videos/object_store.py` writes the tracks and points in bulk after a run finishes. A re-run replaces that video's rows. Only whole-video runs write the store; a `start_s`/`end_s` clip run leaves it as it is.
 
 ### 2.3 The generic tracker writes the store too
 
@@ -83,7 +83,7 @@ The SORT tracker (`apps/analytics/routines/tracking.py`, #24) runs as the `traje
 - After `run_video_analysis` saves its results, if `trajectory_reconstruction` ran, `apps/videos/object_store.py` writes its trajectories with `source="sort"` and `upload=analysis.video`. A re-run replaces that upload's `sort` rows. A failure to write is logged and never fails the analysis.
 - Class comes from the routine's `label` (`object` when it ran on colour segmentation).
 - The SORT tracker has no camera-motion compensation, so its `ref_x`, `ref_y` are frame pixels, and the track has `quality.ground_compensated = false`. Heading, stops and area filters are still computed, and responses flag that the positions move with the camera. No orthomosaic registration for uploads.
-- Stops come from its `is_stationary` gate per segment; colours and thumbnails from the clearest box, as for vehicles, stored under `uploads/{upload_id}/objects/thumbs/`.
+- States and stops come from each sighting's speed over about 1 s (under 0.15 body lengths/s is stationary); colours and thumbnails from the clearest box, as for vehicles, stored under `uploads/{upload_id}/objects/thumbs/`.
 - `/objects/` accepts `upload_id` (owner must be the requesting user) as an alternative to `account_id`.
 
 ### 2.4 Placing points on the orthomosaic
@@ -158,7 +158,7 @@ The response is paginated tracks with a read-SAS thumbnail URL.
 
 `chat_tracking.tracking_context()` reads the store when it has rows, and falls back to the JSON otherwise.
 
-- A vehicle question is first turned into filters, by keyword rules with the instruct model as a fallback. For example, "how many red trucks were stationary?" becomes `class=truck&color=red&state=stationary`.
+- A vehicle question is first turned into filters by keyword rules (an instruct-model fallback is left for later). For example, "how many red trucks were stationary?" becomes `class=truck&color=red&state=stationary`.
 - The exact count from the database is passed to Qwen as a fact, with the "model estimates" caveat.
 
 ### 2.9 Tests

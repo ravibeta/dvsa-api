@@ -6,6 +6,10 @@ report exists, :func:`tracking_context` returns a short summary of it: counts, t
 moment, a sampled timeline and the longest tracks. The whole report carries per-frame data
 and trajectories, far too much for a prompt, so only those figures are kept.
 
+When the video's tracks are also in the object store (apps/videos/object_store.py), exact counts
+from the database for the question's filters ("red trucks", "parked cars") come first, and the
+report summary follows in the space left.
+
 Nothing here raises: no report, an unreadable one or storage being down all give ``None``,
 and the chat answers exactly as it did without it.
 """
@@ -146,15 +150,35 @@ def tracking_context(question: str, account_id, video_id,
         return None
     if str(_setting("DVSA_CHAT_TRACKING", "true")).strip().lower() not in ("1", "true", "yes", "on"):
         return None
+    max_chars = int(_setting("DVSA_CHAT_TRACKING_MAX_CHARS", 3000))
+    facts = _store_facts(question, account_id, video_id)
+    if facts and len(facts) > max_chars:
+        facts = facts[:max_chars].rsplit("\n", 1)[0]
+    room = max_chars - (len(facts) + 1 if facts else 0)
+    text = None
     try:
         config = config or AzureEnvironmentConfig.from_settings()
     except Exception as exc:  # noqa: BLE001
         logger.info("chat tracking: no storage config: %s", type(exc).__name__)
+        config = None
+    if config is not None and room > 200:
+        report = load_report(config, account_id, video_id)
+        if report:
+            text = summarize(report, max_chars=room)
+    combined = "\n".join(t for t in (facts, text) if t) or None
+    if combined:
+        logger.info("chat tracking: %s for %s/%s added (%d chars)",
+                    "store + report" if facts and text else ("store" if facts else "report"),
+                    account_id, video_id, len(combined))
+    return combined
+
+
+def _store_facts(question: str, account_id, video_id) -> Optional[str]:
+    """Exact counts from the object store, or None (no rows, no database, or the store is off)."""
+    try:
+        from apps.videos import object_chat  # noqa: PLC0415
+
+        return object_chat.chat_facts(question, account_id, video_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("chat tracking: object store unavailable: %s", type(exc).__name__)
         return None
-    report = load_report(config, account_id, video_id)
-    if not report:
-        return None
-    text = summarize(report, max_chars=int(_setting("DVSA_CHAT_TRACKING_MAX_CHARS", 3000)))
-    if text:
-        logger.info("chat tracking: report for %s/%s added (%d chars)", account_id, video_id, len(text))
-    return text

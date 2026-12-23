@@ -60,8 +60,14 @@ def _centres(boxes: np.ndarray) -> np.ndarray:
 
 def run_vehicle_pipeline(video_path: str, out_dir: str, cfg: VehiclePipelineConfig,
                          make_detector: Callable[[np.ndarray], VehicleDetector],
-                         progress: Optional[Callable[[float, float], None]] = None) -> dict:
-    """Process one video; returns the report (also written to ``out_dir/vehicles_tracking.json``)."""
+                         progress: Optional[Callable[[float, float], None]] = None,
+                         observer=None) -> dict:
+    """Process one video; returns the report (also written to ``out_dir/vehicles_tracking.json``).
+
+    ``observer`` (optional, e.g. :class:`core.objects.collect.ObjectCollector`) is shown each
+    processed frame (``on_processed``) and the finished tracks (``on_finish``); it never changes
+    the MP4 or the report.
+    """
     t_wall0 = time.perf_counter()
     timing: Dict[str, float] = {}
 
@@ -143,6 +149,8 @@ def run_vehicle_pipeline(video_path: str, out_dir: str, cfg: VehiclePipelineConf
 
                 matched = tracker.update(t, idx, boxes_ref, boxes, scores, classes, in_view=in_view)
                 t0 = lap("tracking", t0)
+                if observer is not None:
+                    observer.on_processed(t - t_first, frame, H, matched, boxes, scores)
 
                 window_ok = all(ok for _, ok in motion_ok_log)
                 items = []
@@ -198,6 +206,8 @@ def run_vehicle_pipeline(video_path: str, out_dir: str, cfg: VehiclePipelineConf
             lap("render_encode", t0)
 
     tracks = tracker.finalize()
+    if observer is not None:
+        observer.on_finish(tracks, state_log, t_first)
     report = _build_report(info, cfg, tracks, state_log, frames_out, np.array(proc_times) - t_first,
                            t_first, last_t, n_decoded, peak, camera_failures)
     report["models"] = {

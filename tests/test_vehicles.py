@@ -307,7 +307,7 @@ def _fake_sas(cfg, blob_name, data, **kwargs):
     return f"https://sadronevideo.blob.core.windows.net/input/{blob_name}?sig=x"
 
 
-def _fake_pipeline(video_path, out_dir, cfg, make_detector, progress=None):
+def _fake_pipeline(video_path, out_dir, cfg, make_detector, progress=None, observer=None):
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "vehicles_tracked.mp4"), "wb") as fh:
         fh.write(b"\x00\x00\x00\x18ftypmp42")
