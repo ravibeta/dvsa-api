@@ -351,7 +351,7 @@ def result_urls(config: AzureEnvironmentConfig, account_id, video_pk, manifest: 
     wanted = {"vggt_slam.json", "output/orthomosaic_approx.png", "output/orthomosaic_approx_trajectory.png",
               "output/occupancy_grid.png",
               "output/scene_aligned.ply", "data/fused_semantic_pointcloud.npz",
-              "data/navigation/occupancy_grid.png", "data/navigation/navigation.json",
+              "data/navigation/navigation.json",
               "data/navigation/exports/occupancy_map.png", "data/navigation/exports/occupancy_map.pgm",
               "data/navigation/exports/occupancy_map.yaml", "data/navigation/exports/orthomosaic_2d.png",
               "data/navigation/exports/orthomosaic_occupancy_overlay.png", FRAME_TAGS, FRAME_EMBEDDINGS}
