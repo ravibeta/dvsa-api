@@ -15,6 +15,7 @@ import logging
 from typing import Any, Dict, Optional, Tuple
 
 from rest_framework import permissions, serializers, status
+from rest_framework.exceptions import APIException
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -76,6 +77,32 @@ def _query(request):
     except oq.QueryError as exc:
         return None, None, None, _error(str(exc))
     return tracks, q, {**notes, **{k: (v.pk if hasattr(v, "pk") else v) for k, v in scope.items()}}, None
+
+
+class ObjectStoreOff(APIException):
+    """Raised by :class:`_StoreOn`; answered by its ``handle_exception``."""
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    default_code = "object_store_off"
+
+
+class _StoreOn:
+    """503 for every request (after authentication) while ``DVSA_OBJECTS_STORE`` is off."""
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        from . import object_store  # noqa: PLC0415
+
+        if not object_store.enabled():
+            raise ObjectStoreOff()
+
+    def handle_exception(self, exc):
+        # Answered here, not by the project's exception handler, so the body has the same
+        # ``unavailable`` / ``reason`` shape as the other 503s (/vehicles, /vggt-slam).
+        if isinstance(exc, ObjectStoreOff):
+            return Response({"state": "failed", "unavailable": True,
+                             "reason": "the object store is turned off on this server (DVSA_OBJECTS_STORE)"},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        return super().handle_exception(exc)
 
 
 class _Thumbs:
@@ -148,7 +175,7 @@ def _int(params, name, default, lo, hi):
     return max(lo, min(hi, int(raw)))
 
 
-class ObjectListAPIView(APIView):
+class ObjectListAPIView(_StoreOn, APIView):
     """``GET`` tracked objects matching the filters, paginated (``limit``, ``offset``)."""
 
     permission_classes = [permissions.IsAuthenticated, IsAccountOwner]
@@ -173,7 +200,7 @@ class ObjectListAPIView(APIView):
                          "results": [track_json(t, thumbs, "points" in include) for t in page]})
 
 
-class ObjectStatsAPIView(APIView):
+class ObjectStatsAPIView(_StoreOn, APIView):
     """``GET`` counts of matching objects grouped by ``group_by`` (default ``class``)."""
 
     permission_classes = [permissions.IsAuthenticated, IsAccountOwner]
@@ -189,7 +216,7 @@ class ObjectStatsAPIView(APIView):
         return Response({**notes, **result, "note": NOTE})
 
 
-class ObjectHeatmapAPIView(APIView):
+class ObjectHeatmapAPIView(_StoreOn, APIView):
     """``GET`` a heatmap (``kind=activity|dwell|paths``, ``cell`` px) of one video or upload.
 
     The PNG (transparent where empty, sized to the orthomosaic in ``map`` space) is stored at
@@ -299,7 +326,7 @@ class ZoneSerializer(serializers.ModelSerializer):
         return attrs
 
 
-class ZoneListCreateAPIView(APIView):
+class ZoneListCreateAPIView(_StoreOn, APIView):
     """``GET`` the caller's zones (``?video_id=`` / ``?upload_id=``); ``POST`` a new one."""
 
     permission_classes = [permissions.IsAuthenticated]
@@ -322,7 +349,7 @@ class ZoneListCreateAPIView(APIView):
         return Response(ZoneSerializer(zone, context={"request": request}).data, status=status.HTTP_201_CREATED)
 
 
-class ZoneDetailAPIView(APIView):
+class ZoneDetailAPIView(_StoreOn, APIView):
     """``GET`` / ``PATCH`` / ``DELETE`` one of the caller's zones."""
 
     permission_classes = [permissions.IsAuthenticated]

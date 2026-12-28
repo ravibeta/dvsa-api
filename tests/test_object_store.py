@@ -13,7 +13,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 import pytest
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from apps.users.models import User
@@ -501,6 +501,52 @@ class ChatTests(StoreFixture):
             ctx = chat_tracking.tracking_context("parked cars?", "5", self.entity.pk)
         assert ctx.startswith("Object store") and "state=stationary" in ctx
 
+
+
+@override_settings(DVSA_OBJECTS_STORE="false")
+class SwitchedOffTests(StoreFixture):
+    """With the store off nothing reads or writes it; the rest of the API is unchanged."""
+
+    def test_endpoints_return_503_after_authentication(self):
+        urls = [("/api/v1/videos/objects/", {"account_id": "5", "video_id": self.entity.pk}),
+                ("/api/v1/videos/objects/stats/", {"account_id": "5", "video_id": self.entity.pk}),
+                ("/api/v1/videos/objects/heatmap/", {"account_id": "5", "video_id": self.entity.pk}),
+                ("/api/v1/videos/zones/", {}), ("/api/v1/videos/zones/1/", {})]
+        for url, params in urls:
+            resp = self.get(url, **params)
+            assert resp.status_code == 503, url
+            assert resp.json()["unavailable"] is True and "DVSA_OBJECTS_STORE" in resp.json()["reason"]
+        resp = self.client.post("/api/v1/videos/zones/", {"name": "lot", "kind": "line", "coords": [[0, 0], [1, 1]]},
+                                format="json")
+        assert resp.status_code == 503 and not Zone.objects.exists()
+        anon = APIClient()
+        assert anon.get("/api/v1/videos/objects/", {"account_id": "5"}).status_code == 401
+
+    def test_chat_gets_only_the_report(self):
+        from core.azure import chat_tracking
+
+        report = {"vehicles": {"unique_track_ids": 4}, "tracks": []}
+        with patch.object(chat_tracking, "load_report", return_value=report), \
+                patch("core.azure.config.AzureEnvironmentConfig.from_settings", return_value=object()), \
+                patch("apps.videos.object_chat.chat_facts") as facts:
+            ctx = chat_tracking.tracking_context("how many red trucks?", "5", self.entity.pk)
+        facts.assert_not_called()
+        assert ctx.startswith(chat_tracking.HEADING) and "Object store" not in ctx
+
+    def test_analysis_hook_does_not_write(self):
+        from apps.analytics.tasks import _store_trajectories
+
+        upload = Video.objects.create(user=self.user, title="clip", file="videos/clip.mp4")
+
+        class A:
+            id, video = 1, upload
+
+        traj = {"trajectories": [{"track_id": 1, "label": "object", "points": [
+            {"frame": i, "t": None, "centroid": [10 + i, 10], "bbox": [5 + i, 5, 10, 10], "score": 1.0}
+            for i in range(5)]}]}
+        _store_trajectories(A, {"video_routines": {"trajectory_reconstruction": traj}},
+                            {"trajectory_reconstruction": {"fps": 5.0}}, "missing.mp4", 1, 10)
+        assert not ObjectTrack.objects.filter(upload=upload).exists()
 
 # ----- the /vehicles endpoint fills the store ----------------------------------------------------
 class VehiclesEndpointStore(StoreFixture):

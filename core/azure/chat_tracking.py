@@ -6,9 +6,10 @@ report exists, :func:`tracking_context` returns a short summary of it: counts, t
 moment, a sampled timeline and the longest tracks. The whole report carries per-frame data
 and trajectories, far too much for a prompt, so only those figures are kept.
 
-When the video's tracks are also in the object store (apps/videos/object_store.py), exact counts
-from the database for the question's filters ("red trucks", "parked cars") come first, and the
-report summary follows in the space left.
+When the object store is on (``DVSA_OBJECTS_STORE``) and holds the video's tracks
+(apps/videos/object_store.py), exact counts from the database for the question's filters ("red
+trucks", "parked cars") come first, and the report summary follows in the space left. With the
+store off, only the report summary is given, as before the store existed.
 
 Nothing here raises: no report, an unreadable one or storage being down all give ``None``,
 and the chat answers exactly as it did without it.
@@ -176,6 +177,10 @@ def tracking_context(question: str, account_id, video_id,
 def _store_facts(question: str, account_id, video_id) -> Optional[str]:
     """Exact counts from the object store, or None (no rows, no database, or the store is off)."""
     try:
+        from apps.videos import object_store  # noqa: PLC0415
+
+        if not object_store.enabled():
+            return None
         from apps.videos import object_chat  # noqa: PLC0415
 
         return object_chat.chat_facts(question, account_id, video_id)
