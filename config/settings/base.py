@@ -477,6 +477,16 @@ DVSA_VEHICLES_MOTION_MODEL = os.environ.get("DVSA_VEHICLES_MOTION_MODEL", "simil
 DVSA_VEHICLES_MAX_RENDER_EDGE = os.environ.get("DVSA_VEHICLES_MAX_RENDER_EDGE", "1920")
 DVSA_VEHICLES_MAX_JOBS = os.environ.get("DVSA_VEHICLES_MAX_JOBS", "1")      # concurrent runs
 DVSA_VEHICLES_SAS_HOURS = os.environ.get("DVSA_VEHICLES_SAS_HOURS", "24")
+
+# Object store (docs/object_store_plan.md): tracked objects as queryable rows.
+# DVSA_OBJECTS_STORE: the one switch for the store. On: whole-video /vehicles runs and SORT analyses
+#   write ObjectTrack/TrackPoint rows, the chat reads them, and /objects/ and /zones/ answer. Off: none
+#   of that happens (the endpoints return 503); /vehicles, /vggt-slam and the chat work as before.
+# DVSA_OBJECTS_GEOREF: place positions on the stored orthomosaic (needs storage access).
+# DVSA_OBJECTS_MAX_SCAN: most tracks a path filter (areas, lines, turns) examines per request.
+DVSA_OBJECTS_STORE = os.environ.get("DVSA_OBJECTS_STORE", "true")
+DVSA_OBJECTS_GEOREF = os.environ.get("DVSA_OBJECTS_GEOREF", "true")
+DVSA_OBJECTS_MAX_SCAN = os.environ.get("DVSA_OBJECTS_MAX_SCAN", "2000")
 DVSA_FFMPEG = os.environ.get("DVSA_FFMPEG", "")    # explicit ffmpeg path (else PATH, else imageio-ffmpeg)
 DVSA_FFPROBE = os.environ.get("DVSA_FFPROBE", "")
 

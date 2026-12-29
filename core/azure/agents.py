@@ -359,8 +359,9 @@ def _account_video_context(account_id: Optional[str], video_id: Optional[str]) -
     return f"[Context: account_id={account_id}, video_id={video_id}]"
 
 
-# Time kept back from the 3D map search for the local consolidation (a model switch plus writing).
-_LOCAL_RAG_RESERVE_SECONDS = 30
+# Time kept back from the 3D map search for the local consolidation (a model switch plus writing,
+# about 3 s when measured). More than this cuts large 3D map searches off before their heatmap.
+_LOCAL_RAG_RESERVE_SECONDS = 10
 
 
 def _local_rag_hits(query_text, account_id, video_id, deadline) -> list:
@@ -1035,15 +1036,19 @@ class FoundryAgents:
             hits = _local_rag_hits(query_text, account_id, video_id, deadline)
             # Counting questions: the vision model also looks at the top keyframes found above.
             looks = _local_rag_look(query_text, account_id, video_id, hits, deadline) if hits else []
-            answer = self._collect_scene(
+            scene = self._collect_scene(
                 scene_future, deadline - _LOCAL_RAG_RESERVE_SECONDS if hits else deadline,
-            ) or self._scene_overview(account_id, video_id)
+            )
+            answer = scene or self._scene_overview(account_id, video_id)
+            # Only a 3D map search's heatmap goes under the answer. The overview's image is the
+            # orthomosaic, which the 3D reconstruction panel already shows.
+            image_url = scene.get("image_url") if scene else None
             if hits:
                 text = _local_rag_answer(query_text, hits, answer, deadline, looks,
                                          account_id, video_id)
                 if text:
-                    if media is not None and answer and answer.get("image_url"):
-                        media["imageUrl"] = answer["image_url"]
+                    if media is not None and image_url:
+                        media["imageUrl"] = image_url
                     if media is not None and looks:
                         # Counted in the keyframe images themselves; see chat_refine.refine().
                         media["fromKeyframeImages"] = True
@@ -1051,8 +1056,8 @@ class FoundryAgents:
             if not answer:
                 return (_SEARCH_DOWN_ASK_OBJECT_MESSAGE if self._has_scene_map(account_id, video_id)
                         else _SEARCH_DOWN_NO_MAP_MESSAGE)
-            if media is not None and answer.get("image_url"):
-                media["imageUrl"] = answer["image_url"]
+            if media is not None and image_url:
+                media["imageUrl"] = image_url
             return answer["text"]
 
         scene_future = (_SCENE_POOL.submit(self._run_scene_in_thread, query_text, account_id,

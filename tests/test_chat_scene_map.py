@@ -141,7 +141,8 @@ def test_search_down_overview_answers_analyze_from_the_stored_map(monkeypatch):
     monkeypatch.setattr(a, "_scene_overview", lambda *x: OVERVIEW)
     media = {}
     out = a.synthesize_from_chat_agent("Provide a complete analysis of this drone video", "5", "2", media=media)
-    assert out == OVERVIEW["text"] and media == {"imageUrl": OVERVIEW["image_url"]}
+    # The overview's image is the orthomosaic, already shown in the 3D panel: not repeated here.
+    assert out == OVERVIEW["text"] and media == {}
     team.assert_not_called()
 
 

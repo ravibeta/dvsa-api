@@ -218,7 +218,9 @@ docker compose -f docker-compose.vggt.yml down
 ```
 
 - `docker/vggt/Dockerfile`: CUDA 12.8, Python 3.12, torch 2.11 (cu128, which RTX 50-series needs),
-  `requirements/vggt.txt`, `git` and `ffmpeg`. It runs as a non-root user.
+  `requirements/vggt.txt`, `requirements/vehicles.txt` (ultralytics, for `/vehicles/`), `git` and
+  `ffmpeg`. It runs as a non-root user. The YOLO weights come from `models/` in the mounted working
+  tree (`DVSA_VEHICLES_MODEL_DIR`).
 - **The working tree is mounted at `/app`.** Code edits are live, and the container uses the same
   `db.sqlite3`, so don't run a local API and the container at the same time.
 - **Downloads are kept between rebuilds.** Weights and upstream checkouts sit in the

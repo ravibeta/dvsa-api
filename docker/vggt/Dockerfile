@@ -50,6 +50,15 @@ RUN pip freeze | grep -E '^(torch|torchvision)==' > /tmp/torch-pins.txt \
     && rm /tmp/vggt-slam.txt /tmp/torch-pins.txt \
     && python -c "import torch, torchvision.ops; print('torch', torch.__version__)"
 
+# The vehicle tracking endpoint's detector (/api/v1/videos/vehicles/). torch/torchvision are held
+# as constraints again so ultralytics keeps the cu128 build. The YOLO weights are not baked in:
+# they are read from DVSA_VEHICLES_MODEL_DIR (default models/ in the bind-mounted working tree).
+COPY requirements/ /tmp/requirements/
+RUN pip freeze | grep -E '^(torch|torchvision)==' > /tmp/torch-pins.txt \
+    && pip install -c /tmp/torch-pins.txt -r /tmp/requirements/vehicles.txt \
+    && rm -rf /tmp/requirements /tmp/torch-pins.txt \
+    && python -c "import ultralytics, torch; print('ultralytics', ultralytics.__version__, 'torch', torch.__version__)"
+
 # Docker CLI only (no daemon), for /orthomosaic/: OpenDroneMap runs as a sibling container through
 # the host's Docker socket (mounted by docker-compose.vggt.yml). Docker's static binary release.
 ARG DOCKER_CLI_VERSION=27.5.1

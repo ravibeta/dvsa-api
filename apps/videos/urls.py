@@ -3,7 +3,7 @@
 from django.urls import path
 from rest_framework.routers import DefaultRouter
 
-from . import views
+from . import object_views, views
 
 app_name = 'videos'
 
@@ -29,4 +29,10 @@ urlpatterns = [
     path('vehicles/', views.VehicleTrackingAPIView.as_view(), name='vehicles'),
     # Direct tool: VGGT 3D reconstruction + semantic map (background job; GET polls).
     path('vggt-slam/', views.VggtSlamAPIView.as_view(), name='vggt-slam'),
+    # Object store: query, count and map tracked objects; zones for area/line filters.
+    path('objects/', object_views.ObjectListAPIView.as_view(), name='objects'),
+    path('objects/stats/', object_views.ObjectStatsAPIView.as_view(), name='objects-stats'),
+    path('objects/heatmap/', object_views.ObjectHeatmapAPIView.as_view(), name='objects-heatmap'),
+    path('zones/', object_views.ZoneListCreateAPIView.as_view(), name='zones'),
+    path('zones/<int:pk>/', object_views.ZoneDetailAPIView.as_view(), name='zone-detail'),
 ] + router.urls

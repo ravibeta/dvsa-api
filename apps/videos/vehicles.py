@@ -12,6 +12,10 @@ so a clip never masquerades as the full-video result. Existing results are reuse
 :func:`track_vehicles` never raises: it returns ``{"state": "completed" | "failed" | "busy", ...}``.
 ``unavailable`` is true when the detector runtime (ultralytics/torch/weights) is missing; that is
 checked before the video is downloaded. At most ``DVSA_VEHICLES_MAX_JOBS`` runs at once (GPU/RAM).
+
+A whole-video run (no ``start_s``/``end_s``) also fills the object store
+(:mod:`apps.videos.object_store`); the result then carries ``objectStore``. A clip run leaves the
+store as it is, so it never replaces a whole video's tracks with a part of them.
 """
 
 from __future__ import annotations
@@ -163,6 +167,17 @@ def _semaphore() -> threading.BoundedSemaphore:
         return _slots
 
 
+def _collector(start_s, end_s):
+    """An object-store collector for a whole-video run when the store is on, else None."""
+    from . import object_store  # noqa: PLC0415
+
+    if start_s is not None or end_s is not None or not object_store.enabled():
+        return None
+    from core.objects.collect import ObjectCollector  # noqa: PLC0415
+
+    return ObjectCollector()
+
+
 def _summary(report: Dict[str, Any]) -> Dict[str, Any]:
     return {k: report.get(k) for k in ("video", "vehicles", "output", "timing_s", "performance")}
 
@@ -193,7 +208,9 @@ def track_vehicles(account_id, video_pk, source_url: str, *, force: bool = False
         video_path = azure_blob.download_blob_to_temp(fresh_source_url(config, source_url))
         download_s = time.perf_counter() - t0
         work_dir = tempfile.mkdtemp(prefix="dvsa-vehicles-")
-        report = run_vehicle_pipeline(video_path, work_dir, pipeline_config(start_s, end_s), make_detector)
+        collector = _collector(start_s, end_s)
+        report = run_vehicle_pipeline(video_path, work_dir, pipeline_config(start_s, end_s), make_detector,
+                                      observer=collector)
 
         names = blob_names(account_id, video_pk, start_s, end_s)
         t0 = time.perf_counter()
@@ -208,8 +225,15 @@ def track_vehicles(account_id, video_pk, source_url: str, *, force: bool = False
             summary["timing_s"] = {**summary["timing_s"], "download": round(download_s, 3),
                                    "upload": round(time.perf_counter() - t0, 3)}
         logger.info("vehicle tracking for video %s uploaded to %s", video_pk, names["video"])
-        return {"state": COMPLETED, "cached": False, "blob": names["video"], "downloadUrl": download_url,
-                "reportUrl": report_url, "summary": summary}
+        out = {"state": COMPLETED, "cached": False, "blob": names["video"], "downloadUrl": download_url,
+               "reportUrl": report_url, "summary": summary}
+        if collector is not None:
+            from . import object_store  # noqa: PLC0415
+
+            out["objectStore"] = object_store.save_vehicle_run(
+                account_id, video_pk, report, collector, config,
+                recorded_at=object_store.recorded_time(video_path))
+        return out
     except Exception as exc:  # noqa: BLE001 - reported to the caller, never raised
         unavailable = isinstance(exc, VehiclesUnavailable)
         logger.warning("vehicle tracking for video %s %s: %s", video_pk,

@@ -83,6 +83,32 @@ def _summarise(results: dict) -> Dict[str, int]:
     return {"objects_detected": objects_detected}
 
 
+def _store_trajectories(analysis, results: dict, params: Optional[Dict[str, dict]], video_path: str,
+                        frame_step: int, max_frames: int) -> None:
+    """Write a ``trajectory_reconstruction`` (SORT) result into the object store. Never raises."""
+    traj = (results.get("video_routines") or {}).get("trajectory_reconstruction")
+    if not isinstance(traj, dict):
+        return
+    try:
+        from apps.videos import object_store
+
+        if not object_store.enabled():
+            return
+        fps = ((params or {}).get("trajectory_reconstruction") or {}).get("fps")
+        if not fps:
+            try:
+                from .routines import video_metadata
+
+                fps = video_metadata(video_path).get("fps") or None
+            except Exception:  # noqa: BLE001 - fps is optional
+                fps = None
+        stored = object_store.save_sort_run(analysis.video, traj, video_path=video_path, fps=fps,
+                                            frame_step=frame_step, max_frames=max_frames)
+        logger.info("Object store for analysis %s: %s", analysis.id, stored)
+    except Exception:  # noqa: BLE001 - the store must not break analysis
+        logger.exception("Object store write failed for analysis %s", analysis.id)
+
+
 @shared_task(bind=True)
 def run_video_analysis(
     self,
@@ -117,6 +143,8 @@ def run_video_analysis(
         analysis.completed_at = timezone.now()
         analysis.error_message = None
         analysis.save()
+
+        _store_trajectories(analysis, results, params, video_path, frame_step, max_frames)
 
         # Parallel, orthogonal observability layer: turn the (unchanged) routine
         # output into wide commentary events. Guarded by a setting and wrapped so

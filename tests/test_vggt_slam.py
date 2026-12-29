@@ -1204,3 +1204,17 @@ def test_query_script_ranks_whole_frames_by_dot_product(tmp_path):
     out = ns["frame_matches"](str(path), np.array([1.0, 0.0], np.float32), 2)
     assert [(m["frame_id"], m["rank"]) for m in out] == [("frame_0002", 1), ("frame_0003", 2)]
     assert ns["frame_matches"](str(tmp_path / "missing.npz"), np.array([1.0, 0.0]), 2) == []
+
+
+def test_result_urls_link_one_occupancy_grid(monkeypatch):
+    """Only the occupancy stage's grid is linked; the navigation stage's copy is left out."""
+    monkeypatch.setattr("core.azure.blob.read_sas_for_blob", lambda cfg, name, **kw: f"https://sa/{name}?sig=x")
+    manifest = {"stages": {
+        "occupancy": {"status": vggt_slam.COMPLETED, "files": ["output/occupancy_grid.png"]},
+        "navigation": {"status": vggt_slam.COMPLETED,
+                       "files": ["data/navigation/occupancy_grid.png", "data/navigation/navigation.json"]},
+    }}
+    urls = vggt_slam.result_urls(None, "5", 2, manifest)
+    assert "output/occupancy_grid.png" in urls
+    assert "data/navigation/navigation.json" in urls
+    assert "data/navigation/occupancy_grid.png" not in urls

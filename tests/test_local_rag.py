@@ -473,3 +473,34 @@ def test_local_rag_answer_passes_the_videos_tracking_report(monkeypatch):
                         lambda q, hits, scene, deadline, looks, tracking=None: seen.setdefault("t", tracking))
     agents_mod._local_rag_answer("how many cars?", [{"frame": "f"}], None, 1e12, None, "5", "2")
     assert seen["t"] == "report 5/2"
+
+
+def test_search_down_local_answer_with_overview_attaches_no_image(monkeypatch):
+    """The overview (no 3D search result) carries the orthomosaic; it must not go under the answer."""
+    a = _agents(monkeypatch, scene=None)
+    overview = {"text": "This 50 s drone flight ...", "image_url": "https://sa/orthomosaic.png?sig=x"}
+    monkeypatch.setattr(a, "_scene_overview", lambda *x: overview)
+    monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x: [{"frame": "f3", "content": "pool", "t": 1.6}])
+    monkeypatch.setattr(agents_mod, "_local_rag_look", lambda *x: [])
+    seen = {}
+    monkeypatch.setattr(agents_mod, "_local_rag_answer",
+                        lambda q, hits, scene, *rest: seen.update(scene=scene) or "LOCAL ANSWER")
+    media = {}
+    assert a.synthesize_from_chat_agent("antenna tower in the video?", "2", "5", media=media) == "LOCAL ANSWER"
+    assert "imageUrl" not in media and seen["scene"] == overview
+
+
+def test_search_down_3d_search_gets_most_of_the_turn(monkeypatch):
+    """Only a short reserve is held back from the 3D search for writing the local answer."""
+    a = _agents(monkeypatch)
+    monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x: [{"frame": "f3", "content": "pool", "t": 1.6}])
+    monkeypatch.setattr(agents_mod, "_local_rag_look", lambda *x: [])
+    monkeypatch.setattr(agents_mod, "_local_rag_answer", lambda *x: "LOCAL ANSWER")
+    waits = []
+    real = a._collect_scene
+    monkeypatch.setattr(a, "_collect_scene",
+                        lambda fut, deadline: waits.append(deadline - agents_mod.time.monotonic()) or real(fut, deadline))
+    a.synthesize_from_chat_agent("where is the mall?", "2", "5", media={})
+    budget = agents_mod._CHAT_TURN_MAX_SECONDS
+    assert agents_mod._LOCAL_RAG_RESERVE_SECONDS <= 10
+    assert waits and waits[0] >= budget - agents_mod._LOCAL_RAG_RESERVE_SECONDS - 2
