@@ -195,11 +195,11 @@ Then the full suite, and a live check:
 
 ## 3. Later PRs
 
-The numbering follows the essay's order. PR 2 is now part of PR 1. PRs 7, 9 and 11 are additions that came out of the query check in §4. PR 8 is the essay's "Cases and evidence" (§8), which its "Where to start" list leaves out.
+The numbering follows the essay's order. The essay's PR 2 is now part of PR 1, and the artifact ledger (§3.1) takes its slot. PRs 7, 9 and 11 are additions that came out of the query check in §4. PR 8 is the essay's "Cases and evidence" (§8), which its "Where to start" list leaves out.
 
 | PR | Scope | Main queries it adds |
 |---|---|---|
-| ~~2. Scene filters and heatmaps~~ | Folded into PR 1 (§2.5, §2.6) | |
+| **2. Artifact ledger** (new; scene filters and heatmaps were folded into PR 1) | One catalog of every artifact a video has, blob as the source of truth, staleness marks, one read path for chat. See §3.1 | (all: faster, cheaper, consistent answers) |
 | **3. Synopsis on the orthomosaic** | `PUT /videos/synopsis/`, a background job: object tubes warped onto the orthomosaic, greedy packing in time, rendered to MP4 with each object's original time printed. Takes the `/objects/` filters. Every tube keeps a link back to its source time range | 18, 82 |
 | **4. Appearance** | DINOv2 embeddings of the clearest crops, stored in pgvector. Rejoin broken tracks within a video. `POST /videos/objects/similar/` takes a track or an uploaded crop and searches all of the account's flights. **Attributes from Qwen2.5-VL on the thumbnails**: body type (van, pickup, SUV, box truck), what it carries or tows (boat, trailer, tyres, furniture) | 1, 3, 5, 6, 25, 27, 42, 44, 48, 49, 76–80, 84, 86 |
 | **5. Rules and alerts** | A saved `/objects/` query plus a condition (count, dwell, crossing). Evaluated when a job finishes writing tracks; fires `alert.detection_triggered` through the existing webhooks. Live RTMP/SRT windows come afterwards | 88, 91, 93–97 |
@@ -209,6 +209,48 @@ The numbering follows the essay's order. PR 2 is now part of PR 1. PRs 7, 9 and 
 | **9. People and other classes** (new) | Optional detector classes `person` and `boat`, with the same store and filters. Class, position, dwell and counts only: at survey height a person is a few pixels wide, so no clothing or carried-object attributes | 8, 11, 15, 37, 53, 61, 65, 66, 89, 92 |
 | **10. Queues and GPU workers** | Separate Celery queues (CPU, GPU, render, light) and splitting long videos into chunks | (scale, not queries) |
 | **11. Query benchmark** (new) | The 97 queries as an evaluation set (`tests/benchmarks/briefcam_queries.yaml`): each one with the endpoint or chat call that answers it, the evidence required and pass criteria, run against sample flights. This is the document's closing recommendation | all supported |
+
+### 3.1 PR 2: the artifact ledger (owner, 31 Dec 2026)
+
+PR 2's slot is free, because scene filters and heatmaps were folded into PR 1. The ledger takes the slot. It comes before the synopsis because every later PR adds another kind of artifact, and each one added without a ledger makes the problem below worse. Source: `Vaidio-Irisity.pdf`, §1 "Memory Without a Ledger".
+
+**The problem.** A video's artifacts live in five places, each chosen by the feature that made it:
+
+| Artifact | Where it lives | In `{account_id}/images/{video_id}/`? | Removed with the video? |
+|---|---|---|---|
+| Keyframes, corners, orthomosaic, reconstruction, tracked video | Blob: `frame…`, `corners/`, `orthomosaic…`, `vggt/`, `vehicles/` | Yes | No |
+| Track thumbnails, heatmaps | Blob: `vehicles/thumbs/`, `objects/` | Yes | No |
+| Tracks, points, zones | Database: `ObjectTrack`, `TrackPoint`, `Zone` | No | Yes (cascade) |
+| Frame captions and embeddings, local | pgvector table `dvsa_frame_docs` | No | No |
+| Frame captions, tags and embeddings, Azure | The account's search index | No | No |
+
+`VideoEntity.delete_video()` deletes only the row. The costs:
+
+- **Different lifetimes.** Blobs, pgvector rows and index documents outlive their video.
+- **Silent staleness.** Video 9/6 tracked its vehicles before its reconstruction existed, so no track has a map position, and nothing records that.
+- **Repeated access checks.** Endpoints, SAS links and the index each check the account their own way.
+- **Chat stitches the answer.** One agent per store, tokens for each, and a fallback when one is slow. The repeated-orthomosaic regression (`db14596`) came from such a fallback.
+- **Blob is not the full record.** Database-only artifacts can't be restored from the account's storage.
+
+**The PR.** One PR, `feat/artifact-ledger`, built in four separate steps, each with its own commit and tests:
+
+1. **Catalog.** A model `VideoArtifact`: account, video, `kind` (keyframes, corners, orthomosaic, reconstruction, tracked_video, tracks, thumbnails, heatmap, frame_docs), `blob_path`, producing job and its settings, the inputs it was built from (`depends_on`, a list of other artifact ids), `created_at`, `state` (ready, stale, failed). Every producer registers what it writes through one helper, `ledger.record(...)`. A management command, `ledger_backfill`, fills the catalog for existing videos by listing their blob folders and counting their rows. Deleting a video goes through `ledger.purge(video)`, which deletes the listed blobs, the pgvector rows and the index documents, then the row.
+2. **Blob as the source of truth.** Each database-only artifact also gets a snapshot under the video's folder: `objects/tracks.jsonl` (tracks and points) and `search/frame_docs.jsonl` (the documents behind pgvector and the index). Tables and indexes become caches. `ledger_restore` rebuilds them from blob. Query work stays in the database.
+3. **Staleness.** When an artifact is rebuilt, everything whose `depends_on` names it is marked stale. Endpoints return `"stale": true` with the artifact. Chat says a result is out of date instead of using it silently. Nothing re-runs on its own.
+4. **One read path.** `GET /api/v1/videos/{id}/catalog/` lists a video's artifacts, their state and their links, behind one access check. Chat gets one planner in place of the per-store calls. It runs the track filters first (cheap and exact), then pgvector, then the 3D scene, and calls Qwen only to check evidence or settle ambiguity. The Azure path stays and takes the place of pgvector when it's on.
+
+**Not in this PR.** The observation ID that ties each detection's crop, embedding, track and map position together is part of PR 4 (appearance), and builds on the catalog. Console changes (a catalog panel and "refresh" on stale items) come in a dvsa-platform PR.
+
+**Tests.**
+
+- `record` and `purge` round trip: blob, pgvector, index and rows are all removed.
+- Backfill finds every kind from a fake blob listing.
+- Snapshot then restore reproduces the tracks and frame documents exactly.
+- Rebuilding a reconstruction marks the tracks that depend on it stale.
+- The catalog endpoint refuses another account's video.
+- The planner skips Qwen when the filters answer the question.
+- With `DVSA_OBJECTS_STORE` off, the catalog still lists blob artifacts and leaves out tracks.
+
 
 ---
 
@@ -360,3 +402,4 @@ It also added three PRs the essay doesn't list: **interactions** (PR7), **people
 2. **Generic tracker:** the SORT tracker also writes to the store (§2.3).
 3. **PR1 scope:** scene filters and heatmaps (the essay's step 2) are folded into PR1 (§2.5, §2.6).
 4. **Not planned:** licence plates, identifying people and clothing stay out, as the essay recommends.
+5. **Artifact ledger (31 Dec 2026):** a ledger PR comes next, before the synopsis. It is listed as four separate steps (§3.1) but ships as one PR.
