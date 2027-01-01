@@ -141,3 +141,17 @@ def delete_video(account_id, video_id) -> None:
         if cur.fetchone()[0] is not None:
             cur.execute(f"DELETE FROM {TABLE} WHERE account_id = %s AND video_id = %s",
                         (str(account_id), str(video_id)))
+
+
+def rows(account_id, video_id) -> List[Dict[str, Any]]:
+    """Every stored row of this account's video, embedding included (for the blob snapshot)."""
+    import json  # noqa: PLC0415
+
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s)", (TABLE,))
+        if cur.fetchone()[0] is None:
+            return []
+        cur.execute(f"SELECT frame, t, content, model, embedding::text FROM {TABLE} "
+                    "WHERE account_id = %s AND video_id = %s ORDER BY frame", (str(account_id), str(video_id)))
+        return [{"frame": f, "t": t, "content": c, "model": m, "embedding": json.loads(e)}
+                for f, t, c, m, e in cur.fetchall()]

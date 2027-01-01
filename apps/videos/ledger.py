@@ -44,7 +44,7 @@ class PurgeIncomplete(RuntimeError):
 
 def record(account_id, video_pk, kind: str, location: str, *, store: str = "blob", producer: str = "",
            variant: str = "", params: Optional[Dict[str, Any]] = None, items: Optional[int] = None,
-           size_bytes: Optional[int] = None, depends_on: Iterable[str] = ()):
+           size_bytes: Optional[int] = None, depends_on: Iterable[str] = (), state: str = "ready"):
     """Create or update the catalog row for one artifact. Never raises; returns the row or None."""
     try:
         if not account_id or not video_pk or int(video_pk) <= 0:
@@ -54,7 +54,7 @@ def record(account_id, video_pk, kind: str, location: str, *, store: str = "blob
         row, _ = VideoArtifact.objects.update_or_create(
             account_id=str(account_id), video_pk=int(video_pk), kind=kind, variant=variant or "",
             defaults={"store": store, "location": location, "producer": producer, "params": params or {},
-                      "items": items, "size_bytes": size_bytes, "state": VideoArtifact.State.READY})
+                      "items": items, "size_bytes": size_bytes, "state": state})
         kinds = list(depends_on or ())
         if kinds:
             row.depends_on.set(VideoArtifact.objects.filter(
@@ -372,6 +372,10 @@ _FOLDER_KINDS = {"corners": "corners/", "reconstruction": "vggt/", "thumbnails":
 
 def classify(rel: str) -> Tuple[str, str]:
     """``(kind, variant)`` for a blob path relative to ``{account}/images/{video}/``."""
+    from . import snapshots  # noqa: PLC0415
+
+    if rel in snapshots.NAMES:
+        return "snapshot", rel
     for test, kind, variant in _BLOB_KINDS:
         if test(rel):
             return kind, variant(rel)
@@ -402,23 +406,58 @@ def backfill(config, entity) -> Dict[str, Any]:
         agg["size"] += int(getattr(blob, "size", 0) or 0)
     kinds = []
     for (kind, variant), agg in found.items():
+        if kind == "snapshot":
+            continue
         location = prefix + _FOLDER_KINDS[kind] if kind in _FOLDER_KINDS else (
             prefix + variant + "/" if kind == "other" else agg["name"])
         record(account_id, video_pk, kind, location, producer="backfill", variant=variant,
                items=agg["items"], size_bytes=agg["size"])
         kinds.append(kind if not variant else f"{kind}:{variant}")
+    from . import snapshots  # noqa: PLC0415
+
+    have = {variant for (kind, variant) in found if kind == "snapshot"}
+    written = []
+
+    def snap(name, write):
+        """The snapshot's path, writing it first when missing; ``(path, state)``."""
+        if name in have:
+            return snapshots.path(account_id, video_pk, name), "ready"
+        try:
+            out = write()
+            written.append(name)
+            return out, "ready"
+        except Exception as exc:  # noqa: BLE001 - the row is kept, marked failed
+            logger.warning("ledger backfill: %s snapshot for %s failed: %s", name, video_pk, type(exc).__name__)
+            return None, "failed"
+
     tracks = ObjectTrack.objects.filter(video_id=video_pk).count()
     if tracks:
-        record(account_id, video_pk, "tracks", "videos_objecttrack", store="db", producer="backfill", items=tracks)
+        path, state = snap(snapshots.TRACKS, lambda: snapshots.snapshot_tracks(account_id, video_pk, config))
+        record(account_id, video_pk, "tracks", "videos_objecttrack", store="db", producer="backfill", items=tracks,
+               params={"snapshot": path}, state=state)
         kinds.append("tracks")
+    from .models import Zone  # noqa: PLC0415
+
+    zones = Zone.objects.filter(video_id=video_pk).count()
+    if zones:
+        path, state = snap(snapshots.ZONES, lambda: snapshots.snapshot_zones(account_id, video_pk, config))
+        record(account_id, video_pk, "zones", "videos_zone", store="db", producer="backfill", items=zones,
+               params={"snapshot": path}, state=state)
+        kinds.append("zones")
     try:
-        from core.local_rag import setting, store  # noqa: PLC0415
+        from core.local_rag import indexer, setting, store  # noqa: PLC0415
 
         if str(setting("DVSA_PGVECTOR_URL", "")):
             n = store.count(account_id, video_pk)
             if n:
+                def write_local():
+                    rows = store.rows(account_id, video_pk)
+                    model = rows[0]["model"] if rows else indexer.model_id()
+                    return snapshots.snapshot_local_docs(account_id, video_pk, rows, model, config)
+
+                path, state = snap(snapshots.LOCAL_DOCS, write_local)
                 record(account_id, video_pk, "frame_docs", store.TABLE, store="pgvector", variant="local",
-                       producer="backfill", items=n)
+                       producer="backfill", items=n, params={"snapshot": path}, state=state)
                 kinds.append("frame_docs:local")
     except Exception as exc:  # noqa: BLE001
         logger.info("ledger backfill: pgvector count for %s failed: %s", video_pk, type(exc).__name__)
@@ -429,10 +468,14 @@ def backfill(config, entity) -> Dict[str, Any]:
                                     select=["id"], top=0, include_total_count=True)
             n = results.get_count() or 0
             if n:
+                # The index's vectors can't be read back reliably, so a missing snapshot stays missing
+                # until the next ingest writes one.
+                path = snapshots.path(account_id, video_pk, snapshots.AZURE_DOCS) \
+                    if snapshots.AZURE_DOCS in have else None
                 record(account_id, video_pk, "frame_docs", getattr(client, "_index_name", "") or "search index",
-                       store="index", variant="azure", producer="backfill", items=n)
+                       store="index", variant="azure", producer="backfill", items=n, params={"snapshot": path})
                 kinds.append("frame_docs:azure")
     except Exception as exc:  # noqa: BLE001
         logger.info("ledger backfill: index count for %s failed: %s", video_pk, type(exc).__name__)
-    return {"video": video_pk, "kinds": sorted(kinds),
+    return {"video": video_pk, "kinds": sorted(kinds), "snapshots_written": written,
             "catalog": VideoArtifact.objects.filter(account_id=account_id, video_pk=video_pk).count()}

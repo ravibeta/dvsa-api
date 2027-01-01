@@ -284,6 +284,7 @@ class VideoArtifact(models.Model):
         TRACKED_VIDEO = "tracked_video", "Vehicle tracking video"
         TRACKING_REPORT = "tracking_report", "Vehicle tracking report"
         TRACKS = "tracks", "Object store tracks"
+        ZONES = "zones", "Zones"
         THUMBNAILS = "thumbnails", "Track thumbnails"
         HEATMAP = "heatmap", "Heatmap"
         FRAME_DOCS = "frame_docs", "Frame documents"

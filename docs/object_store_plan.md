@@ -235,7 +235,16 @@ PR 2's slot is free, because scene filters and heatmaps were folded into PR 1. T
 **The PR.** One PR, `feat/artifact-ledger`, built in four separate steps, each with its own commit and tests:
 
 1. **Catalog.** A model `VideoArtifact`: account, video, `kind` (keyframes, corners, orthomosaic, reconstruction, tracked_video, tracks, thumbnails, heatmap, frame_docs), `blob_path`, producing job and its settings, the inputs it was built from (`depends_on`, a list of other artifact ids), `created_at`, `state` (ready, stale, failed). Every producer registers what it writes through one helper, `ledger.record(...)`. A management command, `ledger_backfill`, fills the catalog for existing videos by listing their blob folders and counting their rows. Deleting a video goes through `ledger.purge(video)`, which deletes the listed blobs, the pgvector rows and the index documents, then the row.
-2. **Blob as the source of truth.** Each database-only artifact also gets a snapshot under the video's folder: `objects/tracks.jsonl` (tracks and points) and `search/frame_docs.jsonl` (the documents behind pgvector and the index). Tables and indexes become caches. `ledger_restore` rebuilds them from blob. Query work stays in the database.
+2. **Blob as the source of truth.** Each database-only artifact also gets a JSON Lines snapshot under the video's folder, rewritten whenever its producer writes. Tables and indexes become caches. Query work stays in the database. Built (31 Dec 2026), with the owner's defaults: restore only by command, zones included, plain `.jsonl`.
+
+   | Snapshot | Written by | Holds |
+   |---|---|---|
+   | `objects/tracks.jsonl` | a vehicle run saving its tracks | every track, its points nested |
+   | `objects/zones.jsonl` | creating, editing or deleting a zone | name, kind, space, coordinates, owner |
+   | `search/frame_docs_local.jsonl` | local RAG indexing | keyframe documents with embeddings; the model id in the header |
+   | `search/frame_docs_azure.jsonl` | ingest | the documents sent to the account's index, vectors included |
+
+   Each file starts with a header line (kind, format version, count, time written). The catalog row keeps the snapshot's path, and is marked `failed` when the write fails; the producer never fails over it. `manage.py ledger_restore --account N --video N [--only tracks|zones|frame_docs]` replaces the database copies from the snapshots, skipping pgvector documents built with a different model. `ledger_backfill` writes missing snapshots from the databases; the Azure snapshot can come only from the next ingest, because the index's vectors can't be read back reliably.
 3. **Staleness.** When an artifact is rebuilt, everything whose `depends_on` names it is marked stale. Endpoints return `"stale": true` with the artifact. Chat says a result is out of date instead of using it silently. Nothing re-runs on its own.
 4. **One read path.** `GET /api/v1/videos/{id}/catalog/` lists a video's artifacts, their state and their links, behind one access check. Chat gets one planner in place of the per-store calls. It runs the track filters first (cheap and exact), then pgvector, then the 3D scene, and calls Qwen only to check evidence or settle ambiguity. The Azure path stays and takes the place of pgvector when it's on.
 

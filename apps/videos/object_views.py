@@ -331,6 +331,20 @@ class ZoneSerializer(serializers.ModelSerializer):
         return attrs
 
 
+def _snapshot_zones(*videos) -> None:
+    """Rewrite the zones snapshot of each video touched, and its catalog row. Never raises."""
+    from . import ledger, snapshots  # noqa: PLC0415
+
+    for video in {v for v in videos if v is not None}:
+        try:
+            name, state = snapshots.snapshot_zones(video.account_id, video.pk), "ready"
+        except Exception as exc:  # noqa: BLE001 - the zone is saved; the catalog marks the copy missing
+            logger.warning("zones: snapshot for video %s failed: %s", video.pk, type(exc).__name__)
+            name, state = None, "failed"
+        ledger.record(video.account_id, video.pk, "zones", "videos_zone", store="db", producer="zones",
+                      items=Zone.objects.filter(video=video).count(), params={"snapshot": name}, state=state)
+
+
 class ZoneListCreateAPIView(_StoreOn, APIView):
     """``GET`` the caller's zones (``?video_id=`` / ``?upload_id=``); ``POST`` a new one."""
 
@@ -351,6 +365,7 @@ class ZoneListCreateAPIView(_StoreOn, APIView):
         if not ser.is_valid():
             return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
         zone = ser.save(user=request.user)
+        _snapshot_zones(zone.video)
         return Response(ZoneSerializer(zone, context={"request": request}).data, status=status.HTTP_201_CREATED)
 
 
@@ -375,11 +390,16 @@ class ZoneDetailAPIView(_StoreOn, APIView):
         ser = ZoneSerializer(zone, data=request.data, partial=True, context={"request": request})
         if not ser.is_valid():
             return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
-        return Response(ZoneSerializer(ser.save(), context={"request": request}).data)
+        before = zone.video
+        zone = ser.save()
+        _snapshot_zones(before, zone.video)
+        return Response(ZoneSerializer(zone, context={"request": request}).data)
 
     def delete(self, request, pk, format=None):
         zone = self._zone(request, pk)
         if zone is None:
             return _error("zone not found", status.HTTP_404_NOT_FOUND)
+        video = zone.video
         zone.delete()
+        _snapshot_zones(video)
         return Response(status=status.HTTP_204_NO_CONTENT)

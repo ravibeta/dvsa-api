@@ -25,7 +25,9 @@ HOST = "https://x.blob.core.windows.net/input"
 class FakeContainer:
     def __init__(self, blobs):
         self.blobs = dict(blobs)  # name -> size
+        self.data = {}  # name -> bytes, for blobs written through upload_blob
         self.fail_deletes = 0
+        self.fail_uploads = False
         self.props_error = None
 
     def list_blobs(self, name_starts_with=""):
@@ -39,6 +41,7 @@ class FakeContainer:
         if name not in self.blobs:
             raise ResourceNotFoundError("gone")
         del self.blobs[name]
+        self.data.pop(name, None)
 
     def get_blob_client(self, name):
         def props():
@@ -47,7 +50,18 @@ class FakeContainer:
             if name not in self.blobs:
                 raise ResourceNotFoundError("gone")
             return {"size": self.blobs[name]}
-        return SimpleNamespace(get_blob_properties=props)
+
+        def upload(data, overwrite=False, content_settings=None):
+            if self.fail_uploads:
+                raise HttpResponseError("storage hiccup")
+            self.data[name] = bytes(data)
+            self.blobs[name] = len(self.data[name])
+
+        def download():
+            if name not in self.data:
+                raise ResourceNotFoundError("gone")
+            return SimpleNamespace(readall=lambda: self.data[name])
+        return SimpleNamespace(get_blob_properties=props, upload_blob=upload, download_blob=download)
 
 
 class FakeSearch:
@@ -66,6 +80,10 @@ class FakeSearch:
         if include_total_count:
             return SimpleNamespace(get_count=lambda: len(hits))
         return hits[:top]
+
+    def upload_documents(self, documents):
+        ids = {d["id"] for d in documents}
+        self.docs = [d for d in self.docs if d["id"] not in ids] + [dict(d) for d in documents]
 
     def delete_documents(self, documents):
         ids = {d["id"] for d in documents}
@@ -361,3 +379,171 @@ class CommandTests(LedgerFixture):
         call_command("ledger_backfill", "--account", "5", stdout=out)
         assert VideoArtifact.objects.filter(video_pk=self.sibling.pk, kind="keyframes").exists()
         assert not VideoArtifact.objects.filter(account_id="6").exists()
+
+
+# ----- snapshots (step 2) -----------------------------------------------------------------------
+from apps.videos import snapshots  # noqa: E402
+from apps.videos.models import TrackPoint, Zone  # noqa: E402
+
+
+class FakeVectorStore:
+    """In-memory stand-in for ``core.local_rag.store`` (pgvector)."""
+
+    TABLE = "dvsa_frame_docs"
+
+    def __init__(self):
+        self.rows_by_video = {}
+
+    def upsert(self, account_id, video_id, rows, model):
+        keep = self.rows_by_video.setdefault((str(account_id), str(video_id)), {})
+        for r in rows:
+            keep[r["frame"]] = {"frame": r["frame"], "t": r.get("t"), "content": r["content"], "model": model,
+                                "embedding": list(r["embedding"])}
+        return len(rows)
+
+    def delete_video(self, account_id, video_id):
+        self.rows_by_video.pop((str(account_id), str(video_id)), None)
+
+    def rows(self, account_id, video_id):
+        return sorted(self.rows_by_video.get((str(account_id), str(video_id)), {}).values(), key=lambda r: r["frame"])
+
+    def count(self, account_id, video_id, model=None):
+        return len(self.rows(account_id, video_id))
+
+
+DOCS = [{"frame": "frame_0001", "t": 0.0, "content": "Keyframe 1: a road.", "embedding": [0.1, 0.2, 0.3]},
+        {"frame": "frame_0002", "t": 0.8, "content": "Keyframe 2: a garage.", "embedding": [0.3, 0.2, 0.1]}]
+
+
+@override_settings(DVSA_PGVECTOR_URL="postgresql://fake")
+class SnapshotTests(LedgerFixture):
+    def setUp(self):
+        super().setUp()
+        self.vectors = FakeVectorStore()
+        from core.local_rag import store
+        for name in ("upsert", "delete_video", "rows", "count"):
+            p = patch.object(store, name, getattr(self.vectors, name))
+            p.start()
+            self.addCleanup(p.stop)
+        track = ObjectTrack.objects.get(video=self.video)
+        TrackPoint.objects.bulk_create([TrackPoint(track=track, t=i * 0.5, ref_x=10.0 * i, ref_y=5.0, state="MOVING",
+                                                   speed_bl_s=1.0) for i in range(3)])
+
+    def _snap(self, name, video=None):
+        return snapshots.path("5", (video or self.video).pk, name)
+
+    def test_tracks_round_trip(self):
+        before = snapshots.track_rows(self.video.pk)
+        snapshots.snapshot_tracks("5", self.video.pk)
+        head, rows = snapshots.read(CONFIG, self._snap(snapshots.TRACKS))
+        assert head["snapshot"] == "tracks" and head["count"] == 1 and head["points"] == 3
+        ObjectTrack.objects.filter(video=self.video).delete()
+        assert snapshots.restore_tracks("5", self.video.pk) == {"tracks": 1, "points": 3}
+        assert snapshots.track_rows(self.video.pk) == before
+        assert snapshots.restore_tracks("5", self.video.pk) == {"tracks": 1, "points": 3}  # twice: same rows
+        assert ObjectTrack.objects.filter(video=self.sibling).count() == 1  # the sibling is untouched
+
+    def test_vehicle_run_writes_the_tracks_snapshot(self):
+        from apps.videos import object_store
+
+        with patch.object(object_store, "vehicle_records", return_value=[]), \
+                patch.object(object_store, "georef_enabled", return_value=False):
+            out = object_store.save_vehicle_run("5", self.video.pk, {}, None, CONFIG)
+        assert out["saved"] is True
+        row = VideoArtifact.objects.get(video_pk=self.video.pk, kind="tracks")
+        assert row.params["snapshot"] == self._snap(snapshots.TRACKS) and row.state == "ready"
+        assert self._snap(snapshots.TRACKS) in self.container.data
+
+    def test_a_failed_snapshot_never_fails_the_run(self):
+        from apps.videos import object_store
+
+        self.container.fail_uploads = True
+        with patch.object(object_store, "vehicle_records", return_value=[]), \
+                patch.object(object_store, "georef_enabled", return_value=False):
+            out = object_store.save_vehicle_run("5", self.video.pk, {}, None, CONFIG)
+        assert out["saved"] is True
+        row = VideoArtifact.objects.get(video_pk=self.video.pk, kind="tracks")
+        assert row.state == "failed" and row.params["snapshot"] is None
+
+    def test_zone_edits_rewrite_the_snapshot_and_restore(self):
+        body = {"name": "gate", "kind": "polygon", "space": "ref", "coords": [[0, 0], [10, 0], [10, 10]],
+                "video_id": self.video.pk}
+        r = self.client.post("/api/v1/videos/zones/", body, format="json")
+        assert r.status_code == 201, r.content
+        _head, rows = snapshots.read(CONFIG, self._snap(snapshots.ZONES))
+        assert [z["name"] for z in rows] == ["gate"]
+        self.client.patch(f"/api/v1/videos/zones/{r.json()['id']}/", {"name": "north gate"}, format="json")
+        _head, rows = snapshots.read(CONFIG, self._snap(snapshots.ZONES))
+        assert [z["name"] for z in rows] == ["north gate"]
+        assert VideoArtifact.objects.get(video_pk=self.video.pk, kind="zones").items == 1
+        Zone.objects.filter(video=self.video).delete()
+        assert snapshots.restore_zones("5", self.video.pk) == {"zones": 1, "skipped_no_user": 0}
+        assert Zone.objects.get(video=self.video).name == "north gate"
+        self.client.delete(f"/api/v1/videos/zones/{Zone.objects.get(video=self.video).pk}/")
+        assert snapshots.read(CONFIG, self._snap(snapshots.ZONES))[1] == []
+
+    def test_local_docs_round_trip_and_model_check(self):
+        from core.local_rag import indexer
+
+        snapshots.snapshot_local_docs("5", self.video.pk, DOCS, indexer.model_id())
+        assert snapshots.restore_local_docs("5", self.video.pk) == {"documents": 2}
+        assert [r["embedding"] for r in self.vectors.rows("5", self.video.pk)] == [d["embedding"] for d in DOCS]
+        snapshots.snapshot_local_docs("5", self.video.pk, DOCS, "some-other-model")
+        out = snapshots.restore_local_docs("5", self.video.pk)
+        assert "skipped" in out and "some-other-model" in out["skipped"]
+
+    def test_ingest_snapshots_the_azure_documents_and_restores_them(self):
+        from core.azure import blob as blob_mod
+        from core.azure.session import SessionAzureEnvironment as Env
+
+        env = Env.__new__(Env)
+        env.index_name, env.config = "dvsa-index-s-5", CONFIG
+        docs = iter([{"indexed": f"5-{i:04d}", "errors": None,
+                      "document": {"id": f"5-{i:04d}", "account_id": "5", "vector": [0.5, 0.5],
+                                   "path": f"5/images/{self.video.pk}/frame{i}.jpg"}} for i in range(2)])
+        with patch.object(Env, "video_indexer", SimpleNamespace(configured=False)), \
+                patch.object(blob_mod, "get_uploaded_frames", return_value=2), \
+                patch.object(blob_mod, "get_image_blob_url", return_value="u"), \
+                patch.object(Env, "vectorize_and_index_frame", side_effect=lambda **kw: next(docs)):
+            env.ingest_video("sas", "5", self.video.pk)
+        _head, rows = snapshots.read(CONFIG, self._snap(snapshots.AZURE_DOCS))
+        assert [d["id"] for d in rows] == ["5-0000", "5-0001"]
+        row = VideoArtifact.objects.get(kind="frame_docs", variant="azure")
+        assert row.params["snapshot"] == self._snap(snapshots.AZURE_DOCS)
+        self.search.docs = [d for d in self.search.docs if not d["id"].startswith("5-")]
+        assert snapshots.restore_azure_docs("5", self.video.pk) == {"documents": 2}
+        assert {"5-0000", "5-0001"} <= {d["id"] for d in self.search.docs}
+
+    def test_backfill_writes_missing_snapshots_once(self):
+        from core.local_rag import indexer
+
+        self.vectors.upsert("5", self.video.pk, DOCS, indexer.model_id())
+        Zone.objects.create(user=self.user, video=self.video, name="lot", kind="line", space="ref",
+                            coords=[[0, 0], [5, 5]])
+        out = ledger.backfill(CONFIG, self.video)
+        assert sorted(out["snapshots_written"]) == sorted([snapshots.TRACKS, snapshots.ZONES, snapshots.LOCAL_DOCS])
+        assert "zones" in out["kinds"]
+        assert not VideoArtifact.objects.filter(kind="other").exists()
+        assert VideoArtifact.objects.get(kind="frame_docs", variant="local").params["snapshot"] \
+            == self._snap(snapshots.LOCAL_DOCS)
+        again = ledger.backfill(CONFIG, self.video)
+        assert again["snapshots_written"] == []
+        assert ledger.classify(snapshots.TRACKS) == ("snapshot", snapshots.TRACKS)
+
+    def test_purge_removes_the_snapshots(self):
+        snapshots.snapshot_tracks("5", self.video.pk)
+        ledger.request_delete(self.video, wait=True)
+        assert self._snap(snapshots.TRACKS) not in self.container.blobs
+
+    def test_restore_command(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        snapshots.snapshot_tracks("5", self.video.pk)
+        ObjectTrack.objects.filter(video=self.video).delete()
+        out = StringIO()
+        call_command("ledger_restore", "--account", "5", "--video", str(self.video.pk), stdout=out)
+        text = out.getvalue()
+        assert "tracks: {'tracks': 1, 'points': 3}" in text and "zones: {'skipped': 'no snapshot'}" in text
+        assert ObjectTrack.objects.filter(video=self.video).count() == 1

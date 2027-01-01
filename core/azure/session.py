@@ -282,12 +282,15 @@ class SessionAzureEnvironment:
 
         # 3) Vectorize + index each frame.
         indexed = 0
+        documents: List[Dict[str, Any]] = []
         for frame_number in range(frames):
             image_url = blob_mod.get_image_blob_url(video_sas_url, frame_number, video_id=video_id)
             try:
-                self.vectorize_and_index_frame(account_id=account_id,
-                                              frame_number=frame_number, image_url=image_url)
+                res = self.vectorize_and_index_frame(account_id=account_id,
+                                                     frame_number=frame_number, image_url=image_url)
                 indexed += 1
+                if isinstance(res, dict) and res.get("document") and not res.get("errors"):
+                    documents.append(res["document"])
             except Exception as exc:  # noqa: BLE001
                 logger.warning("frame %s index failed: %s", frame_number, exc)
         ops.append({"frames": frames, "indexed": indexed})
@@ -298,8 +301,19 @@ class SessionAzureEnvironment:
                 ledger.record(account_id, video_id, "keyframes", f"{ledger.blob_prefix(account_id, video_id)}frame",
                               producer="ingest", items=frames)
             if indexed:
+                from apps.videos import snapshots  # noqa: PLC0415
+
+                snapshot, snap_state = None, "failed"
+                if documents:
+                    try:
+                        snapshot = snapshots.snapshot_azure_docs(account_id, video_id, documents, self.config)
+                        snap_state = "ready"
+                    except Exception as exc:  # noqa: BLE001 - indexed; the catalog marks the copy missing
+                        logger.warning("ingest: frame docs snapshot for %s failed: %s", video_id,
+                                       type(exc).__name__)
                 ledger.record(account_id, video_id, "frame_docs", self.index_name, store="index", variant="azure",
-                              producer="ingest", items=indexed, depends_on=("keyframes",))
+                              producer="ingest", items=indexed, depends_on=("keyframes",),
+                              params={"snapshot": snapshot}, state=snap_state)
         return {"video_sas_url": video_sas_url, "frames": frames, "indexed": indexed}
 
     # ----- agentic Q&A delegations ---------------------------------------

@@ -263,13 +263,19 @@ def save_vehicle_run(account_id, video_pk, report: Dict[str, Any], collector, co
 
         counts = write_tracks({"video": entity, "account_id": str(account_id)}, "vehicles", records,
                               recorded_at, extra, put_thumb)
-        from . import ledger  # noqa: PLC0415
+        from . import ledger, snapshots  # noqa: PLC0415
 
+        try:
+            snapshot, state = snapshots.snapshot_tracks(account_id, video_pk, config), "ready"
+        except Exception as exc:  # noqa: BLE001 - the tracks are stored; the catalog marks the copy missing
+            logger.warning("object store: tracks snapshot for %s/%s failed: %s", account_id, video_pk,
+                           type(exc).__name__)
+            snapshot, state = None, "failed"
         depends = ("orthomosaic", "reconstruction") if geo is not None else ()
         ledger.record(account_id, video_pk, "tracks", "videos_objecttrack", store="db", producer="vehicles",
-                      items=counts.get("tracks"), params={"points": counts.get("points"),
+                      items=counts.get("tracks"), params={"points": counts.get("points"), "snapshot": snapshot,
                                                           "map_source": map_source if geo else None},
-                      depends_on=depends)
+                      depends_on=depends, state=state)
         ledger.record(account_id, video_pk, "thumbnails", THUMB_BLOB.format(
             account=account_id, video=video_pk, no=0).rsplit("/", 1)[0] + "/", producer="vehicles",
             items=counts.get("tracks"))
