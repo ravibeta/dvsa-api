@@ -252,6 +252,89 @@ PR 2's slot is free, because scene filters and heatmaps were folded into PR 1. T
 - With `DVSA_OBJECTS_STORE` off, the catalog still lists blob artifacts and leaves out tracks.
 
 
+
+#### 3.1.1 Step 1 in detail: the catalog
+
+**Model.** `VideoArtifact` in `apps/videos/models.py`, with a new migration in `apps/videos/migrations/`. It has no foreign key to the video, only `account_id` and `video_pk` as plain values, the same pair the blob paths use. That way the catalog outlives a deleted row and can still drive cleanup of what the row left behind.
+
+| Field | Meaning |
+|---|---|
+| `account_id`, `video_pk` | Owner and video, both indexed |
+| `kind` | `keyframes`, `corners`, `orthomosaic`, `flight_log`, `reconstruction`, `tracked_video`, `tracking_report`, `tracks`, `thumbnails`, `heatmap`, `frame_docs` |
+| `variant` | Tells apart several artifacts of one kind: the heatmap kind, the vehicles time window. Empty otherwise |
+| `store` | `blob`, `db`, `pgvector` or `index` |
+| `location` | A blob path or prefix, or the table or index name |
+| `producer`, `params` | The endpoint or job that wrote it and the settings it used |
+| `items`, `size_bytes` | Count of files or rows, and total size, where cheap to know |
+| `depends_on` | Other artifacts it was built from. Filled now, used in step 3 |
+| `state` | `ready`, `stale` or `failed` |
+| `created_at`, `updated_at` | |
+
+`(account_id, video_pk, kind, variant)` is unique, so a re-run updates its row rather than adding one.
+
+**Helper.** `apps/videos/ledger.py`:
+
+- `record(...)`: update or create one row. Best effort: a failure is logged and never fails the producer.
+- `artifacts(account_id, video_pk)`: the rows, newest first.
+- `purge(account_id, video_pk)`: one pass of the delete described below. Safe to run again at any point.
+
+**Delete (owner, 31 Dec 2026).** A video and its source MP4 must never outlive each other. Deleting either one makes the video inactive at once; the rest follows, with retries until nothing is left.
+
+1. **Mark.** `VideoEntity.status` becomes a new value, `Deleting`. The default manager hides such videos, so no endpoint, chat turn or job can start on them. Purge uses a second manager, `all_objects`.
+2. **Derived artifacts.** Delete the blobs under `{account_id}/images/{video_pk}/`; the documents the chat's own scope selects in the account's index (`account_id eq '<acct>' and (startswith(path, '<acct>/images/<video>/') or video_id eq '<video>')`); the pgvector rows (`store.delete_video`); and the track, point and zone rows.
+3. **Source.** Delete the MP4 named by `video_url` / `sas_url`. It may live outside `images/{video_pk}/`, because it maps one-to-one to the video.
+4. **Row.** Delete the `VideoEntity` (its `ImageEntity` rows cascade), then its catalog rows.
+
+Every step treats "already gone" as done, so a pass can be repeated, or restarted after a crash, without harm. Steps 1–3 may fail and be retried. Step 4 runs only when steps 2 and 3 have succeeded and no job for the video is still running; a job that finishes after step 2 leaves output that the next pass removes. Progress is kept on a `VideoPurge` row: state, attempts, last error and steps done.
+
+A missing source MP4 found any other way, for example during backfill, also starts a delete. This happens only on a definite "blob not found". An authorization or network error never counts as missing, because the storage credentials have failed before ("Signature did not match").
+
+**Producers that call `record`.**
+
+| Producer | Kind | Location |
+|---|---|---|
+| `frame_extract.py` | `keyframes` | `…/frame…` blobs |
+| `views.py` corners, `vggt_slam.py` corners stage | `corners` | `…/corners/` |
+| `orthomosaic_jobs.py` | `orthomosaic` | `orthomosaic_blob_name` |
+| `views.py` flight-log upload | `flight_log` | `flight_log_blob_name` |
+| `vggt_slam.py` `_upload_paths` | `reconstruction` | `…/vggt/` |
+| `vehicles.py` | `tracked_video`, `tracking_report` | `…/vehicles/…` (variant = window) |
+| `object_store.py` | `tracks` (db), `thumbnails` | `videos_objecttrack`, `…/vehicles/thumbs/` |
+| `object_views.py` heatmap | `heatmap` (variant = kind) | `…/objects/heatmap_{kind}.png` |
+| `local_rag/indexer.py` | `frame_docs` (pgvector) | `dvsa_frame_docs` |
+| `session.py` / `document.py` | `frame_docs` (index) | the account's index name |
+
+**Commands.**
+
+- `manage.py ledger_backfill [--account N] [--video N] [--dry-run]`: lists each video's blob folder and maps its subfolders to kinds. It counts track rows and pgvector rows. It can't find search index documents (see finding 1), so it reports them as unknown.
+- `manage.py ledger_purge [--account N --video N | --pending]`: for operators. Marks and purges one video, or retries every unfinished delete. There is no dry run.
+
+**Endpoint.** Users delete a video id, never a file: there is no endpoint that deletes the source MP4 or any artifact on its own, and the MP4 goes only as part of its video's delete. `DELETE /api/v1/videos/entities/<pk>/` (exact path to match the console's routes) checks the account, marks the video, starts a purge in the background and answers `202` with the `VideoPurge` state. Calling it again retries; calling it after the video is gone answers `404`. `GET` on the same path shows progress while the video is `Deleting`. The existing `DELETE /videos/<pk>/` is for the older upload record (`Video`, a local file with no blob artifacts) and stays as it is.
+
+**Switch.** None. Recording adds one row per artifact and can't break a producer. `DVSA_OBJECTS_STORE` still decides whether tracks exist at all.
+
+**Findings from mapping the code.**
+
+1. Frame documents are already scoped. Each account has its own index (`dvsa-index-s-<account>`) and every document carries a filterable `video_id`. The local pgvector table is keyed by `(account_id, video_id, frame)`, the same convention, so no re-indexing is needed. If a difference turns up during the build, the local table is brought in line with Azure and re-indexed (owner's decision).
+2. The source MP4 is stored at `{account_id}/{uuid}.ext`. That's fine: it maps one-to-one to the video, and the delete above keeps their lifetimes together.
+3. Nothing deleted a `VideoEntity` or cleaned up after one: `delete_video()` is never called. The delete above closes that gap.
+
+**Tests** (`tests/test_ledger.py`):
+
+- A re-run updates its row and doesn't duplicate it.
+- A failing `record` doesn't fail the producer.
+- Each producer in the table records its kind, with blob and Azure faked.
+- Backfill maps a fake blob listing to kinds and counts.
+- Purge removes blobs, index documents, pgvector rows, track rows, the source MP4, the video row and catalog rows for that video only, leaving the account's other videos.
+- A `Deleting` video is invisible to the list, detail, chat and job endpoints.
+- A failure in any step leaves the video `Deleting`; a second pass finishes it. Running a pass twice, or after the video is gone, changes nothing.
+- The row isn't deleted while a job for the video is running.
+- An authorization error on the source blob doesn't start a delete; a definite not-found does.
+- The endpoint answers `202`, then `404` once the video is gone, and refuses another account's video.
+- Another account's video is untouched by backfill and purge.
+
+**Not in step 1.** The snapshots (step 2), stale marking (step 3), the catalog endpoint and planner (step 4), and console changes (a delete button and progress, in a dvsa-platform PR).
+
 ---
 
 ## 4. Coverage check against the 97 BriefCam queries
