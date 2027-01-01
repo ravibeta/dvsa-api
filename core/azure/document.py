@@ -82,7 +82,8 @@ def form_and_upload_document(config: AzureEnvironmentConfig, search_client, acco
     errors = ",".join(r.error_message for r in results if getattr(r, "error_message", None)).strip(",")
     if errors:
         logger.info("upload errors: %s", errors)
-    return {"indexed": doc["id"], "errors": errors or None}
+    # ``document`` is what the index now holds; ingest keeps it for the video's blob snapshot.
+    return {"indexed": doc["id"], "errors": errors or None, "document": doc}
 
 
 def parse_description_json(description: str) -> Optional[Dict[str, Any]]:

@@ -633,6 +633,10 @@ def _stage_runners(ctx: Dict[str, Any]) -> Dict[str, Callable[[Dict[str, Any]], 
         for label, jpg, _meta in frames:
             container.get_blob_client(f"{folder}/{label}.jpg").upload_blob(
                 jpg, overwrite=True, content_settings=ContentSettings(content_type="image/jpeg"))
+        from . import ledger  # noqa: PLC0415
+
+        ledger.record(ctx["account_id"], ctx["video_pk"], "corners", f"{folder}/", producer="vggt-slam",
+                      items=len(frames))
         return {"summary": {"corners": len(frames)}}
 
     def _reconstruct(spec):
@@ -848,6 +852,12 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
             manifest.update(state=COMPLETED, completed_at=_now())
             _save_manifest(config, prefix, work_dir, manifest)
             logger.info("vggt-slam for video %s completed (%s)", video_pk, prefix)
+            from . import ledger  # noqa: PLC0415
+
+            ledger.record(account_id, video_pk, "reconstruction", f"{prefix}/", producer="vggt-slam",
+                          params={k: v for k, v in manifest["params"].items() if k != "queries"},
+                          items=sum(len(s.get("files") or []) for s in manifest["stages"].values()),
+                          depends_on=("corners",))
             return _set_state(account_id, video_pk, COMPLETED, blob_prefix=prefix,
                               urls=result_urls(config, account_id, video_pk, manifest))
     except Exception as exc:  # noqa: BLE001 - must never impact the rest of the system

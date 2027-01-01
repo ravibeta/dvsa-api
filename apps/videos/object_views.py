@@ -272,9 +272,14 @@ class ObjectHeatmapAPIView(_StoreOn, APIView):
             from core.azure import blob as azure_blob  # noqa: PLC0415
             from core.azure.config import AzureEnvironmentConfig  # noqa: PLC0415
 
+            from . import ledger  # noqa: PLC0415
+
             name = f"{notes['account_id']}/images/{notes['video']}/objects/heatmap_{kind}.png"
-            return azure_blob.put_blob_and_sas(AzureEnvironmentConfig.from_settings(), name, png,
-                                               content_type="image/png", ttl_hours=24)
+            url = azure_blob.put_blob_and_sas(AzureEnvironmentConfig.from_settings(), name, png,
+                                              content_type="image/png", ttl_hours=24)
+            ledger.record(notes["account_id"], notes["video"], "heatmap", name, producer="objects-heatmap",
+                          variant=kind, size_bytes=len(png), depends_on=("tracks",))
+            return url
         except Exception as exc:  # noqa: BLE001 - the hotspots still answer the question
             logger.warning("objects: heatmap PNG not stored: %s", type(exc).__name__)
             return None
@@ -326,6 +331,20 @@ class ZoneSerializer(serializers.ModelSerializer):
         return attrs
 
 
+def _snapshot_zones(*videos) -> None:
+    """Rewrite the zones snapshot of each video touched, and its catalog row. Never raises."""
+    from . import ledger, snapshots  # noqa: PLC0415
+
+    for video in {v for v in videos if v is not None}:
+        try:
+            name, state = snapshots.snapshot_zones(video.account_id, video.pk), "ready"
+        except Exception as exc:  # noqa: BLE001 - the zone is saved; the catalog marks the copy missing
+            logger.warning("zones: snapshot for video %s failed: %s", video.pk, type(exc).__name__)
+            name, state = None, "failed"
+        ledger.record(video.account_id, video.pk, "zones", "videos_zone", store="db", producer="zones",
+                      items=Zone.objects.filter(video=video).count(), params={"snapshot": name}, state=state)
+
+
 class ZoneListCreateAPIView(_StoreOn, APIView):
     """``GET`` the caller's zones (``?video_id=`` / ``?upload_id=``); ``POST`` a new one."""
 
@@ -346,6 +365,7 @@ class ZoneListCreateAPIView(_StoreOn, APIView):
         if not ser.is_valid():
             return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
         zone = ser.save(user=request.user)
+        _snapshot_zones(zone.video)
         return Response(ZoneSerializer(zone, context={"request": request}).data, status=status.HTTP_201_CREATED)
 
 
@@ -370,11 +390,16 @@ class ZoneDetailAPIView(_StoreOn, APIView):
         ser = ZoneSerializer(zone, data=request.data, partial=True, context={"request": request})
         if not ser.is_valid():
             return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
-        return Response(ZoneSerializer(ser.save(), context={"request": request}).data)
+        before = zone.video
+        zone = ser.save()
+        _snapshot_zones(before, zone.video)
+        return Response(ZoneSerializer(zone, context={"request": request}).data)
 
     def delete(self, request, pk, format=None):
         zone = self._zone(request, pk)
         if zone is None:
             return _error("zone not found", status.HTTP_404_NOT_FOUND)
+        video = zone.video
         zone.delete()
+        _snapshot_zones(video)
         return Response(status=status.HTTP_204_NO_CONTENT)

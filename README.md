@@ -192,6 +192,30 @@ semantic-vggt-slam's layout:
 - `output/` (`orthomosaic_approx.png`, `occupancy_grid.png`, `scene_aligned.ply`)
 - `output/<search_term>/` (`heatmaps/`, `result.json`, `highlight.ply`)
 
+### Asking the 3D map
+
+Questions about a video are now answered from its 3D semantic map, not from a search over
+separate frames. A run on a five-minute flight (385 keyframes) goes through these stages:
+
+![The 3D reconstruction panel: every stage completed, with its time and summary](docs/images/vggt_stages.jpg)
+
+The stitched orthomosaic is checked against the 3D map and shown when it matches:
+
+![Orthomosaic stitched from the video frames, matched to the 3D map with 30 features](docs/images/vggt_orthomosaic.jpg)
+
+Asked *"where is the parking garage?"*, the chat answered:
+
+> In the 3D semantic map of this video, "parking garage" is clearest in keyframe 66 (≈52 s into
+> the flight), followed by keyframe 213 (≈169.6 s), keyframe 256 (≈204 s). Its first strong
+> appearance is about 52 s from the start of the 307.418 s flight, roughly 17% of the way along.
+> It matched 144 points of the reconstructed scene.
+
+The heatmap beside the answer is the evidence. It shows the similarity between the query and each
+patch of the best keyframe, and the brightest cells sit on the circular parking structure at the
+top left:
+
+![Keyframe 66, its similarity to "parking garage", and the overlay](docs/images/vggt_query_parking_garage.jpg)
+
 `vggt_slam.json` records every stage's status, parameters and time, plus the upstream commits
 used. It is uploaded after each stage, so a retry resumes where the last run stopped:
 

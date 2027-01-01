@@ -98,6 +98,22 @@ class VideoEntityViewSet(viewsets.ModelViewSet):
         video.create_video(account_id=str(request.user.pk))
         return Response(self.get_serializer(video).data, status=status.HTTP_201_CREATED)
 
+    def destroy(self, request, *args, **kwargs):
+        """Delete a video id and, eventually, everything it has (see :mod:`apps.videos.ledger`).
+
+        The video is hidden at once; its artifacts, source file and row follow in the background.
+        Answers ``202`` with the progress; calling again retries and shows progress; ``404`` once gone.
+        """
+        from . import ledger  # noqa: PLC0415
+
+        entity = VideoEntity.all_objects.filter(pk=kwargs.get("pk"), account_id=str(request.user.pk)).first()
+        if entity is None:
+            return Response({"error": "video not found"}, status=status.HTTP_404_NOT_FOUND)
+        purge = ledger.request_delete(entity)
+        return Response({"id": entity.pk, "status": VideoEntity.Status.DELETING, "delete": purge.state,
+                         "attempts": purge.attempts, "waitingOn": purge.last_error or None},
+                        status=status.HTTP_202_ACCEPTED)
+
 
 # --------------------------------------------------------------------------
 # Hardened video-upload validation helpers.
@@ -606,6 +622,10 @@ class CornersAPIView(APIView):
                 blob_name = f"{account_id}/images/{video_pk}/corners/{label}.jpg"
                 download_url = azure_blob.put_blob_and_sas(cfg, blob_name, jpg_bytes)
                 corners.append({"label": label, "downloadUrl": download_url, **meta})
+            from . import ledger  # noqa: PLC0415
+
+            ledger.record(account_id, video_pk, "corners", f"{account_id}/images/{video_pk}/corners/",
+                          producer="corners", items=len(corners))
 
             return Response({"account_id": str(account_id), "video_pk": video_pk,
                               "count": len(corners), "corners": corners},
@@ -915,6 +935,10 @@ class OrthomosaicAPIView(APIView):
             return Response({"error": "the flight record could not be stored"},
                             status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         logger.info("flight log for video %s stored (%d GPS fixes)", video_pk, fixes)
+        from . import ledger  # noqa: PLC0415
+
+        ledger.record(account_id, video_pk, "flight_log", orthomosaic_priors.flight_log_blob_name(account_id, video_pk),
+                      producer="orthomosaic", items=fixes, size_bytes=len(raw))
         return None
 
     def put(self, request, pk=None, format=None):

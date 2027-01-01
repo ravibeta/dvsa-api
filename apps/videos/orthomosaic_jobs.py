@@ -186,6 +186,11 @@ def run_job(account_id, video_pk, source_url: str) -> Dict[str, Any]:
             url = azure_blob.put_blob_and_sas(config, blob_name, jpeg)
             summary = report.get("output", {})
             logger.info("orthomosaic for video %s uploaded (%s, %s)", video_pk, summary, used)
+            from . import ledger  # noqa: PLC0415
+
+            ledger.record(account_id, video_pk, "orthomosaic", blob_name, producer="orthomosaic",
+                          params={"backend": opts.get("backend"), **used}, size_bytes=len(jpeg),
+                          depends_on=("flight_log",))
             return _set_state(account_id, video_pk, COMPLETED, downloadUrl=url,
                               blob=blob_name, output=summary, **used)
     except Exception as exc:  # noqa: BLE001 - must never impact the rest of the system
