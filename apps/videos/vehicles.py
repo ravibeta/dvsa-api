@@ -38,6 +38,7 @@ COMPLETED, FAILED, BUSY, NONE = "completed", "failed", "busy", "none"
 
 _guard = threading.Lock()
 _slots: Optional[threading.BoundedSemaphore] = None
+_active: set = set()  # (account, video) pairs being tracked now; a video delete waits for them
 
 
 def _setting(name: str, default):
@@ -198,6 +199,9 @@ def track_vehicles(account_id, video_pk, source_url: str, *, force: bool = False
     slots = _semaphore()
     if not slots.acquire(blocking=False):
         return {"state": BUSY, "reason": "another vehicle tracking job is running; retry later"}
+    key = (str(account_id), str(video_pk))
+    with _guard:
+        _active.add(key)
     video_path = work_dir = None
     try:
         missing = runtime_missing()
@@ -225,6 +229,13 @@ def track_vehicles(account_id, video_pk, source_url: str, *, force: bool = False
             summary["timing_s"] = {**summary["timing_s"], "download": round(download_s, 3),
                                    "upload": round(time.perf_counter() - t0, 3)}
         logger.info("vehicle tracking for video %s uploaded to %s", video_pk, names["video"])
+        from . import ledger  # noqa: PLC0415
+
+        window = _range_suffix(start_s, end_s).lstrip("_")
+        ledger.record(account_id, video_pk, "tracked_video", names["video"], producer="vehicles", variant=window,
+                      params={"start_s": start_s, "end_s": end_s})
+        ledger.record(account_id, video_pk, "tracking_report", names["report"], producer="vehicles",
+                      variant=window, params={"start_s": start_s, "end_s": end_s})
         out = {"state": COMPLETED, "cached": False, "blob": names["video"], "downloadUrl": download_url,
                "reportUrl": report_url, "summary": summary}
         if collector is not None:
@@ -247,4 +258,6 @@ def track_vehicles(account_id, video_pk, source_url: str, *, force: bool = False
                 logger.info("vehicles temp cleanup failed: %s", exc)
         if work_dir:
             shutil.rmtree(work_dir, ignore_errors=True)
+        with _guard:
+            _active.discard(key)
         slots.release()

@@ -82,6 +82,11 @@ def extract_frames(config: AzureEnvironmentConfig, video_sas_url: str, *,
         _describe(config, video_sas_url, n, video_id, timestamp=ts, upload=jpg)
         for n, (ts, jpg) in enumerate(samples)
     ]
+    from . import ledger  # noqa: PLC0415
+
+    ledger.record(account_id, video_id, "keyframes", f"{ledger.blob_prefix(account_id, video_id)}frame",
+                  producer="extract-frames", items=len(frames),
+                  params={"source": source, "stride_s": stride_seconds})
     return source, frames
 
 

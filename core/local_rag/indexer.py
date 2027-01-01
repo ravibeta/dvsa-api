@@ -100,6 +100,11 @@ def index_video(account_id, video_id, config=None, progress=None) -> Dict[str, A
     summary = {"keyframes": len(captions), "captioned": sum(1 for c in captions.values() if c),
                "documents": stored, "seconds": round(time.monotonic() - started, 1)}
     logger.info("local rag: indexed video %s/%s %s", account_id, video_id, summary)
+    from apps.videos import ledger  # noqa: PLC0415
+
+    ledger.record(account_id, video_id, "frame_docs", store.TABLE, store="pgvector", variant="local",
+                  producer="local-rag", items=stored, params={"model": model_id()},
+                  depends_on=("reconstruction",))
     return summary
 
 

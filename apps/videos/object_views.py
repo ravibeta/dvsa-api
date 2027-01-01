@@ -272,9 +272,14 @@ class ObjectHeatmapAPIView(_StoreOn, APIView):
             from core.azure import blob as azure_blob  # noqa: PLC0415
             from core.azure.config import AzureEnvironmentConfig  # noqa: PLC0415
 
+            from . import ledger  # noqa: PLC0415
+
             name = f"{notes['account_id']}/images/{notes['video']}/objects/heatmap_{kind}.png"
-            return azure_blob.put_blob_and_sas(AzureEnvironmentConfig.from_settings(), name, png,
-                                               content_type="image/png", ttl_hours=24)
+            url = azure_blob.put_blob_and_sas(AzureEnvironmentConfig.from_settings(), name, png,
+                                              content_type="image/png", ttl_hours=24)
+            ledger.record(notes["account_id"], notes["video"], "heatmap", name, producer="objects-heatmap",
+                          variant=kind, size_bytes=len(png), depends_on=("tracks",))
+            return url
         except Exception as exc:  # noqa: BLE001 - the hotspots still answer the question
             logger.warning("objects: heatmap PNG not stored: %s", type(exc).__name__)
             return None

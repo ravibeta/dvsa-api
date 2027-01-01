@@ -47,6 +47,9 @@ class VideoEntitySerializer(serializers.ModelSerializer):
     class Meta:
         model = VideoEntity
         fields = '__all__'
+        # Set by the server only. A user who could repoint sas_url could make a delete remove
+        # another video's file; status is how a delete hides the video.
+        read_only_fields = ('account_id', 'sas_url', 'video_url', 'index_name', 'status')
 
     def to_representation(self, instance):
         data = super().to_representation(instance)

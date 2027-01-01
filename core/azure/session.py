@@ -291,6 +291,15 @@ class SessionAzureEnvironment:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("frame %s index failed: %s", frame_number, exc)
         ops.append({"frames": frames, "indexed": indexed})
+        if video_id:
+            from apps.videos import ledger  # noqa: PLC0415
+
+            if frames:
+                ledger.record(account_id, video_id, "keyframes", f"{ledger.blob_prefix(account_id, video_id)}frame",
+                              producer="ingest", items=frames)
+            if indexed:
+                ledger.record(account_id, video_id, "frame_docs", self.index_name, store="index", variant="azure",
+                              producer="ingest", items=indexed, depends_on=("keyframes",))
         return {"video_sas_url": video_sas_url, "frames": frames, "indexed": indexed}
 
     # ----- agentic Q&A delegations ---------------------------------------

@@ -306,10 +306,10 @@ A missing source MP4 found any other way, for example during backfill, also star
 
 **Commands.**
 
-- `manage.py ledger_backfill [--account N] [--video N] [--dry-run]`: lists each video's blob folder and maps its subfolders to kinds. It counts track rows and pgvector rows. It can't find search index documents (see finding 1), so it reports them as unknown.
+- `manage.py ledger_backfill [--account N] [--video N]`: lists each video's blob folder and maps its subfolders to kinds. It counts track rows, pgvector rows and the video's frame documents in the account's index (the chat's own filter). A video whose source file is definitely gone is deleted.
 - `manage.py ledger_purge [--account N --video N | --pending]`: for operators. Marks and purges one video, or retries every unfinished delete. There is no dry run.
 
-**Endpoint.** Users delete a video id, never a file: there is no endpoint that deletes the source MP4 or any artifact on its own, and the MP4 goes only as part of its video's delete. `DELETE /api/v1/videos/entities/<pk>/` (exact path to match the console's routes) checks the account, marks the video, starts a purge in the background and answers `202` with the `VideoPurge` state. Calling it again retries; calling it after the video is gone answers `404`. `GET` on the same path shows progress while the video is `Deleting`. The existing `DELETE /videos/<pk>/` is for the older upload record (`Video`, a local file with no blob artifacts) and stays as it is.
+**Endpoint.** Users delete a video id, never a file: there is no endpoint that deletes the source MP4 or any artifact on its own, and the MP4 goes only as part of its video's delete. `DELETE /api/v1/videos/video-entities/<pk>/` (the console's existing resource, which until now deleted only the row) checks the account, marks the video, starts a purge in the background and answers `202` with the `VideoPurge` state. Calling it again retries and shows progress; after the video is gone it answers `404`. A `Deleting` video is `404` to `GET`, like any hidden video. `account_id`, `sas_url`, `video_url`, `index_name` and `status` become read-only in the video serializer: a user who could repoint `sas_url` could make a delete remove another video's file. The existing `DELETE /videos/<pk>/` is for the older upload record (`Video`, a local file with no blob artifacts) and stays as it is.
 
 **Switch.** None. Recording adds one row per artifact and can't break a producer. `DVSA_OBJECTS_STORE` still decides whether tracks exist at all.
 

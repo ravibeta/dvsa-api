@@ -53,6 +53,13 @@ class Video(models.Model):
         return self.title
 
 
+class ActiveVideoManager(models.Manager):
+    """Hides videos being deleted, so no endpoint, chat turn or job can start on one."""
+
+    def get_queryset(self):
+        return super().get_queryset().exclude(status=VideoEntity.Status.DELETING)
+
+
 class VideoEntity(models.Model):
     """Account-scoped drone video (ported from ezvision my_droneworld_api).
 
@@ -68,6 +75,7 @@ class VideoEntity(models.Model):
         COMPLETED = "Completed", "Completed"
         CANCELED = "Canceled", "Canceled"
         RESERVED = "Reserved", "Reserved"
+        DELETING = "Deleting", "Deleting"
 
     account_id = models.CharField(max_length=255)
     video_url = models.CharField(null=True, blank=True, max_length=1024)
@@ -78,6 +86,10 @@ class VideoEntity(models.Model):
                               default=Status.INITIALIZED)
     created = models.DateTimeField(auto_now_add=True)
     modified = models.DateTimeField(auto_now=True)
+
+    # ``objects`` leaves out videos being deleted; ``all_objects`` (the purge) sees every row.
+    objects = ActiveVideoManager()
+    all_objects = models.Manager()
 
     def __str__(self):
         return f"VideoEntity(id={self.id}, account_id={self.account_id}, status={self.status})"
@@ -254,3 +266,88 @@ class Zone(models.Model):
 
     def __str__(self):
         return f"Zone({self.id}, {self.kind} {self.name!r})"
+
+
+class VideoArtifact(models.Model):
+    """One artifact a :class:`VideoEntity` has: the artifact ledger (``docs/object_store_plan.md`` §3.1).
+
+    Keyed by the plain ``(account_id, video_pk)`` pair the blob paths use, with no foreign key, so
+    the row outlives a deleted video and can still drive cleanup of what it left behind.
+    """
+
+    class Kind(models.TextChoices):
+        KEYFRAMES = "keyframes", "Keyframes"
+        CORNERS = "corners", "Corner frames"
+        ORTHOMOSAIC = "orthomosaic", "Orthomosaic"
+        FLIGHT_LOG = "flight_log", "Flight record"
+        RECONSTRUCTION = "reconstruction", "3D reconstruction"
+        TRACKED_VIDEO = "tracked_video", "Vehicle tracking video"
+        TRACKING_REPORT = "tracking_report", "Vehicle tracking report"
+        TRACKS = "tracks", "Object store tracks"
+        THUMBNAILS = "thumbnails", "Track thumbnails"
+        HEATMAP = "heatmap", "Heatmap"
+        FRAME_DOCS = "frame_docs", "Frame documents"
+        OTHER = "other", "Other"
+
+    class Store(models.TextChoices):
+        BLOB = "blob", "Blob"
+        DB = "db", "Database"
+        PGVECTOR = "pgvector", "pgvector"
+        INDEX = "index", "Search index"
+
+    class State(models.TextChoices):
+        READY = "ready", "Ready"
+        STALE = "stale", "Stale"
+        FAILED = "failed", "Failed"
+
+    account_id = models.CharField(max_length=255, db_index=True)
+    video_pk = models.PositiveIntegerField(db_index=True)
+    kind = models.CharField(max_length=32, choices=Kind.choices)
+    variant = models.CharField(max_length=128, blank=True, default="")
+    store = models.CharField(max_length=16, choices=Store.choices, default=Store.BLOB)
+    location = models.CharField(max_length=1024)
+    producer = models.CharField(max_length=64, blank=True, default="")
+    params = models.JSONField(default=dict, blank=True)
+    items = models.PositiveIntegerField(null=True, blank=True)
+    size_bytes = models.BigIntegerField(null=True, blank=True)
+    depends_on = models.ManyToManyField("self", symmetrical=False, blank=True, related_name="dependents")
+    state = models.CharField(max_length=16, choices=State.choices, default=State.READY)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["account_id", "video_pk", "kind", "variant"],
+                                               name="unique_video_artifact")]
+        ordering = ["-updated_at"]
+
+    def __str__(self):
+        suffix = f":{self.variant}" if self.variant else ""
+        return f"VideoArtifact({self.account_id}/{self.video_pk} {self.kind}{suffix})"
+
+
+class VideoPurge(models.Model):
+    """Progress of deleting one :class:`VideoEntity` and everything it has (see ``ledger.purge``).
+
+    Kept after the video is gone, as the record that it was deleted.
+    """
+
+    class State(models.TextChoices):
+        PENDING = "pending", "Pending"
+        RUNNING = "running", "Running"
+        DONE = "done", "Done"
+
+    account_id = models.CharField(max_length=255, db_index=True)
+    video_pk = models.PositiveIntegerField()
+    source_url = models.CharField(max_length=1024, blank=True, default="")
+    state = models.CharField(max_length=16, choices=State.choices, default=State.PENDING, db_index=True)
+    steps = models.JSONField(default=dict, blank=True)
+    attempts = models.PositiveIntegerField(default=0)
+    last_error = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["account_id", "video_pk"], name="unique_video_purge")]
+
+    def __str__(self):
+        return f"VideoPurge({self.account_id}/{self.video_pk} {self.state})"
