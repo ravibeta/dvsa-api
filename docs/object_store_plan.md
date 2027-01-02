@@ -357,6 +357,41 @@ A missing source MP4 found any other way, for example during backfill, also star
 
 ---
 
+### 3.2 What each kind of artifact is for (1 Jan 2027)
+
+A reference for step 4, whose planner has to pick among these. "Flag" is what turns the producer on; defaults are in brackets.
+
+| Artifact | What it is | Where it lives | Made by (flag) | Used for |
+|---|---|---|---|---|
+| **Frame embeddings, Azure** | One 1536-number vector per extracted frame, from Azure AI Vision's image embedding (padded to 1536) | The account's search index `dvsa-index-s-<account>`, field `vector`; copy in `search/frame_docs_azure.jsonl` | Ingest on upload, when Azure is configured | Chat's search agent: vector search fused with keyword search over captions and tags |
+| **Frame embeddings, local** | One 384-number vector per 3D keyframe: `BAAI/bge-small-en-v1.5` over that keyframe's caption and tags | pgvector table `dvsa_frame_docs`; copy in `search/frame_docs_local.jsonl` | Local indexer after a completed 3D reconstruction (`DVSA_LOCAL_RAG` [on] + `DVSA_PGVECTOR_URL`, and `VGGT_ALLOWED` [off] for the reconstruction) | Chat's local path: the stand-in for the Azure index |
+| **Frame embeddings, CLIP** | One CLIP ViT-L/14 image vector per 3D keyframe | `vggt/data/frame_features/frame_embeddings.npz` | 3D reconstruction, frame features stage (`VGGT_ALLOWED`) | Map search ranks whole keyframes for a phrase (the keyframe and similarity panels under a 3D answer) |
+| **Object detections** | Boxes with a class and a score | Azure AI Vision's `objects` in each index document; the vehicle detector's boxes are kept only as tracks (below); cars found on the orthomosaic for a map answer are not stored | Ingest (Azure); vehicle tracking; a map answer | Keyword search over objects (Azure); tracking; the scale of a measured map answer |
+| **Captions** | A sentence describing a frame | Azure: `caption` and `description` in each index document. Local: the Qwen2.5-VL caption of each 3D keyframe, in `dvsa_frame_docs` | Ingest (Azure); local indexer (Ollama on the host) | Keyword and vector search; the text chat cites |
+| **Tags** | Short labels for a frame | Azure: `tags` and `labels` from Azure AI Vision. Local: aerial tags scored by CLIP against a fixed vocabulary, `vggt/data/frame_features/frame_tags.json`, folded into the local documents | Ingest (Azure); 3D reconstruction (`VGGT_ALLOWED`) | Keyword search; the local documents' text |
+| **Annotations** | A searchable index field, boosted 1.5x in ranking | `annotations` in the index schema | Nothing writes it today; it is empty | Reserved for analyst notes. Nothing reads it but the ranking boost |
+| **Graph** | A spatio-temporal knowledge graph: accounts, videos, frames, objects, concepts, places, grid cells and their relations | Files written by the sample: `dvsa_kg.graphml`, `.json`, `.cypher` | `examples/knowledge_graph/index_to_graph.py`, run by hand over an Azure index | An offline sample (PR #35). Not stored by the API and not used by chat |
+| **Object store** | Tracks (class, times, speeds, stops, colour, boxes in video and map space), their points, and zones | Tables `videos_objecttrack`, `videos_trackpoint`, `videos_zone`; copies in `objects/tracks.jsonl`, `objects/zones.jsonl`; thumbnails in `vehicles/thumbs/` | Vehicle tracking and the generic tracker (`DVSA_OBJECTS_STORE` [on]; map positions need `DVSA_OBJECTS_GEOREF` [on] and a map) | `/objects/` filters, stats, heatmaps and zones; tracking facts in chat |
+| **pgvector** | The Postgres database with the `vector` extension (container `dvsa_pgvector`) | Table `dvsa_frame_docs`, keyed by account, video and keyframe | Started by the compose stack; used only when `DVSA_PGVECTOR_URL` is set | Holds the local frame embeddings above |
+| **3D reconstruction artifacts** | Keyframes, point clouds, the fused semantic point cloud, CLIP features, frame features and tags, navigation maps, `output/scene_aligned.ply`, `output/occupancy_grid.png`, one folder per map search (`output/<query>/`: result, highlight, heatmap), and the manifest `vggt_slam.json` | `{account}/images/{video}/vggt/` | `/vggt-slam/` on a GPU (`VGGT_ALLOWED`) | "Where is X" answers from the 3D map, the heatmap under them, the keyframes the local index captions, the fallback map |
+| **`orthomosaic.jpg`** | The stitched map: the video's frames stitched by OpenDroneMap, with the flight record's positions when there is one. The sharpest map | `{account}/images/{video}/orthomosaic.jpg` | On upload (`DVSA_ORTHOMOSAIC_AUTO` [on]) or "Rebuild orthomosaic" | First choice for track map positions, chat's second pass and map answers; shown when it matches the 3D map |
+| **`orthomosaic_approx.png`** (+ `_trajectory`) | A top-down render of the 3D point cloud; the `_trajectory` version has the flight path drawn on it | `vggt/output/` | 3D reconstruction, occupancy stage | The map when there is no stitched one; the flight path view |
+| **`orthomosaic_2d.png`** (+ `orthomosaic_occupancy_overlay.png`) | A top-down image painted from the fused voxels at the navigation grid's resolution, aligned pixel for pixel with `occupancy_map.pgm`; the overlay lays one on the other | `vggt/data/navigation/exports/` | 3D reconstruction, navigation stage | Navigation and occupancy views; offered as downloads. Not used by chat |
+| **`orthomosaic_choice.json`** | A cached comparison (matching features) of the stitched map and the 3D render | `vggt/` | Written the first time the reconstruction status is read | Decides which map the console shows |
+| **Drawn over a map** | `objects/heatmap_{activity,dwell,paths}.png`, `objects/map_answer.jpg` | `{account}/images/{video}/objects/` | `/objects/heatmap/`; a measured map answer | Shown under an answer; rebuilt on request |
+
+The 3D renders are PNG files, not JPEG. Only the stitched map is a JPEG.
+
+**What chat can still answer when features are off.** This is as things stand today; step 4's planner should change the last row.
+
+| Setup | What answers |
+|---|---|
+| Azure search up | The Azure team over the Azure frame embeddings, captions, tags and objects |
+| Azure down; 3D reconstruction on and done; local index on | Local frame embeddings plus the 3D map, with keyframe looks and the tracking report |
+| Azure down; 3D reconstruction done; local index off or empty | The 3D map alone |
+| Any of the above, and the question names the orthomosaic | A map answer, when the video has a stitched map or a 3D render and Ollama is up |
+| Azure down; 3D reconstruction off (the default) | A fixed "Frame search is unavailable right now" message. The extracted frames have no local embeddings: only the Azure ingest embeds them, and the local indexer reads 3D keyframes only |
+
 ## 4. Coverage check against the 97 BriefCam queries
 
 Key:
