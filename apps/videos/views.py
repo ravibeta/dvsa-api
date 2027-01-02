@@ -479,7 +479,9 @@ class ChatAPIView(APIView):
             refined = chat_refine.refine(query_text, answer, account_id,
                                          video_id=str(video_id) if video_id else None,
                                          image_url=media.get("imageUrl"),
-                                         from_keyframe_images=bool(media.get("fromKeyframeImages")))
+                                         # A measured map answer isn't rewritten either.
+                                         from_keyframe_images=bool(media.get("fromKeyframeImages")
+                                                                   or media.get("answeredFromMap")))
         except Exception:  # noqa: BLE001
             logger.exception("chat refine failed; keeping the original answer")
         from core.azure.chat_guard import clean_answer
@@ -505,6 +507,8 @@ def _stale_note(query_text, account_id, video_id, media):
         from . import ledger
 
         kinds = list(media.get("usedKinds") or [])
+        if media.get("answeredFromMap"):
+            return ledger.stale_note(account_id, video_id, kinds)  # the map alone
         if media.get("imageUrl"):
             kinds.append("reconstruction")  # the 3D map's heatmap is under the answer
         if chat_tracking.wanted(query_text):

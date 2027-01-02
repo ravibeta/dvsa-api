@@ -147,7 +147,7 @@ def mark_dependents(rebuilt) -> List[Any]:
         direct = []
         for row in rows:
             made = row.built_at or row.created_at
-            if rebuilt.kind in _inputs(row) and (at is None or made is None or made < at) and _mark(
+            if rebuilt.kind in _inputs(row) and (at is None or made is None or made <= at) and _mark(
                     row, {"input": rebuilt.kind, "variant": rebuilt.variant, "at": at.isoformat() if at else None}):
                 direct.append(row)
         return direct + _cascade(rows, direct)
