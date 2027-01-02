@@ -349,7 +349,7 @@ def test_job_retries_without_priors_when_the_build_with_them_fails():
             patch.object(ortho, "build_orthomosaic", side_effect=build):
         jpeg, _, used = jobs._build("7", 42, "v.mp4", "w", {}, SimpleNamespace())
     assert jpeg == b"plain" and len(calls) == 2
-    assert used["priors"] == "none" and "ODM exited with 1" in used["priorsReason"]
+    assert used["priors"] == "none" and used["priorsReason"] == "the build with flight-record positions failed"
 
 
 def test_status_keeps_an_earlier_image_apart_from_a_failed_attempt():
@@ -357,7 +357,8 @@ def test_status_keeps_an_earlier_image_apart_from_a_failed_attempt():
     with patch.object(jobs, "result_url", return_value="https://x/input/7/images/42/orthomosaic.jpg?sig"):
         state = jobs.status("7", 42, SimpleNamespace())
     assert state["state"] == jobs.COMPLETED and "reason" not in state
-    assert state["lastAttempt"] == {"reason": "Docker not found.", "unavailable": True, "state": jobs.FAILED}
+    assert state["lastAttempt"] == {"reason": jobs.REASONS["unavailable"], "reasonCode": "unavailable",
+                                    "unavailable": True, "state": jobs.FAILED}
 
 
 # ------------------------------------------------------------------ endpoint

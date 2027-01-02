@@ -97,7 +97,8 @@ def _jpeg(img, side: int) -> bytes:
     return out.getvalue()
 
 
-def parse_box(reply: str, size: Tuple[int, int]) -> Optional[Tuple[int, int, int, int]]:
+def parse_box(reply: str, size: Tuple[int, int], min_area: float = 0.005,
+              max_area: float = 0.9) -> Optional[Tuple[int, int, int, int]]:
     """The first ``bbox_2d`` in the model's reply, clamped to the image; ``None`` if unusable."""
     match = re.search(r"\[.*\]", reply or "", re.DOTALL)
     if not match:
@@ -112,7 +113,7 @@ def parse_box(reply: str, size: Tuple[int, int]) -> Optional[Tuple[int, int, int
     x1, x2 = sorted((max(0.0, min(w, x1)), max(0.0, min(w, x2))))
     y1, y2 = sorted((max(0.0, min(h, y1)), max(0.0, min(h, y2))))
     area = (x2 - x1) * (y2 - y1) / float(w * h)
-    if area < 0.005 or area > 0.9:  # a speck, or the whole frame: nothing to zoom into
+    if area < min_area or area > max_area:  # a speck, or the whole frame: nothing to zoom into
         return None
     return int(x1), int(y1), int(x2), int(y2)
 

@@ -313,6 +313,11 @@ class VideoArtifact(models.Model):
     size_bytes = models.BigIntegerField(null=True, blank=True)
     depends_on = models.ManyToManyField("self", symmetrical=False, blank=True, related_name="dependents")
     state = models.CharField(max_length=16, choices=State.choices, default=State.READY)
+    # When the artifact itself was made (a producer: now; the backfill: its blobs' time). Staleness
+    # compares these, not ``updated_at``, which any catalog write moves.
+    built_at = models.DateTimeField(null=True, blank=True)
+    # Why it is stale: ``{"input": kind, "variant": ..., "at": iso time}``; empty when not stale.
+    stale_because = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

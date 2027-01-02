@@ -479,7 +479,9 @@ class ChatAPIView(APIView):
             refined = chat_refine.refine(query_text, answer, account_id,
                                          video_id=str(video_id) if video_id else None,
                                          image_url=media.get("imageUrl"),
-                                         from_keyframe_images=bool(media.get("fromKeyframeImages")))
+                                         # A measured map answer isn't rewritten either.
+                                         from_keyframe_images=bool(media.get("fromKeyframeImages")
+                                                                   or media.get("answeredFromMap")))
         except Exception:  # noqa: BLE001
             logger.exception("chat refine failed; keeping the original answer")
         from core.azure.chat_guard import clean_answer
@@ -488,7 +490,33 @@ class ChatAPIView(APIView):
                 "downloadUrl": None, "refinedBy": "qwen" if refined else "none"}
         if refined:
             body["draftText"] = clean_answer(answer)
+        note = _stale_note(query_text, account_id, video_id, media)
+        if note:
+            body["text"] = f"{body['text']}\n\n{note}"
+            body["stale"] = True
         return Response(body, status=status.HTTP_200_OK)
+
+
+def _stale_note(query_text, account_id, video_id, media):
+    """Say so when the answer rests on an out-of-date artifact, instead of using it silently."""
+    if not video_id:
+        return None
+    try:
+        from core.azure import chat_tracking
+
+        from . import ledger
+
+        kinds = list(media.get("usedKinds") or [])
+        if media.get("answeredFromMap"):
+            return ledger.stale_note(account_id, video_id, kinds)  # the map alone
+        if media.get("imageUrl"):
+            kinds.append("reconstruction")  # the 3D map's heatmap is under the answer
+        if chat_tracking.wanted(query_text):
+            kinds.append("tracks")  # a vehicle question reads the tracks
+        return ledger.stale_note(account_id, video_id, kinds)
+    except Exception:  # noqa: BLE001
+        logger.exception("stale note failed")
+        return None
 
 
 def _guard_query(query_text):

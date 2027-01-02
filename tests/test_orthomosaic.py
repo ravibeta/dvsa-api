@@ -265,7 +265,7 @@ def test_run_job_without_docker_fails_fast_and_cleanly(storage):
     with patch("core.azure.orthomosaic.resolve_engine", side_effect=RuntimeError("Docker not found.")):
         state = jobs.run_job("7", 42, SAS)          # must not raise
     assert state["state"] == jobs.FAILED and state["unavailable"] is True
-    assert "Docker" in state["reason"]
+    assert state["reasonCode"] == "unavailable" and "Docker" not in state["reason"]
     storage.download.assert_not_called()           # no 150 MB download on a box that cannot run ODM
     storage.put.assert_not_called()
     assert ("7", "42") not in jobs._active
@@ -275,8 +275,33 @@ def test_run_job_swallows_any_other_failure(storage):
     with patch("core.azure.orthomosaic.resolve_engine", return_value={}), \
             patch("core.azure.orthomosaic.build_orthomosaic", side_effect=RuntimeError("ODM exited with 137")):
         state = jobs.run_job("7", 42, SAS)
-    assert state["state"] == jobs.FAILED and state["unavailable"] is False and "137" in state["reason"]
+    assert state["state"] == jobs.FAILED and state["unavailable"] is False
+    assert state["reasonCode"] == "memory" and "137" not in state["reason"]
     storage.put.assert_not_called()
+
+
+def test_a_failed_stitch_is_explained_without_server_paths(storage, tmp_path, settings):
+    """The live case: six dark frames, no overlap. The user reads why; the log path stays in the log."""
+    settings.DVSA_ORTHOMOSAIC_WORK_DIR = str(tmp_path)
+    project = tmp_path / "7-42" / "work" / "project"
+    project.mkdir(parents=True)
+    (project / "reconstruction.log").write_text(
+        "[INFO] Found 6 usable images\n[ERROR] The program could not process this dataset using the "
+        "current settings.\n", encoding="utf-8")
+    log = str(project / "reconstruction.log")
+    with patch("core.azure.orthomosaic.resolve_engine", return_value={}), \
+            patch("core.azure.orthomosaic.build_orthomosaic",
+                  side_effect=RuntimeError(f"Process exited with 1. See {log}")):
+        state = jobs.run_job("7", 42, SAS)
+    assert state["state"] == jobs.FAILED and state["reasonCode"] == "features"
+    assert "only 6 frames" in state["reason"] and "/" not in state["reason"]
+
+
+def test_an_old_reason_with_a_path_is_reworded_on_read():
+    jobs._set_state("7", 43, jobs.FAILED, reason="Process exited with 1. See /odm-work/7-43/x.log")
+    with patch.object(jobs, "result_url", return_value=None):
+        state = jobs.status("7", 43, config=object())
+    assert state["reasonCode"] == "failed" and "/odm-work" not in state["reason"]
 
 
 def test_start_job_reuses_completed_and_running_work():

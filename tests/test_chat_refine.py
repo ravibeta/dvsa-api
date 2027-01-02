@@ -65,7 +65,8 @@ def test_prompt_tag_is_random_per_call():
 @ON
 def test_collect_images_heatmap_then_orthomosaic_shrunk():
     with patch.object(chat_refine, "_fetch_url", return_value=_jpeg()) as fetch, \
-            patch.object(chat_refine, "_orthomosaic_bytes", return_value=_jpeg(6000, 5000)) as ortho:
+            patch.object(chat_refine, "_orthomosaic_bytes",
+                         return_value=(chat_refine.ORTHO_LABEL, _jpeg(6000, 5000))) as ortho:
         images = chat_refine.collect_images(CFG, 5, "3", "https://sa/heat.png?sig=x")
     fetch.assert_called_once_with("https://sa/heat.png?sig=x")
     ortho.assert_called_once_with(CFG, 5, "3")
@@ -76,11 +77,41 @@ def test_collect_images_heatmap_then_orthomosaic_shrunk():
 @ON
 def test_collect_images_skips_missing_sources():
     with patch.object(chat_refine, "_fetch_url", return_value=None), \
-            patch.object(chat_refine, "_orthomosaic_bytes", return_value=None):
+            patch.object(chat_refine, "_orthomosaic_bytes", return_value=("x", None)):
         assert chat_refine.collect_images(CFG, 5, "3", "https://sa/heat.png") == []
     with patch.object(chat_refine, "_orthomosaic_bytes") as ortho:
         assert chat_refine.collect_images(CFG, 5, None, None) == []
     ortho.assert_not_called()
+
+
+class _Blob:
+    def __init__(self, store, name):
+        self.store, self.name = store, name
+
+    def exists(self):
+        return self.name in self.store
+
+    def download_blob(self):
+        return SimpleNamespace(readall=lambda: self.store[self.name])
+
+
+def _service(store):
+    return SimpleNamespace(get_blob_client=lambda container, blob: _Blob(store, blob))
+
+
+def test_the_stitched_map_is_preferred():
+    store = {"5/images/3/orthomosaic.jpg": b"odm", "5/images/3/vggt/output/orthomosaic_approx.png": b"3d"}
+    with patch("core.azure.blob.service_client", return_value=_service(store)):
+        assert chat_refine._orthomosaic_bytes(CFG, 5, "3") == (chat_refine.ORTHO_LABEL, b"odm")
+
+
+def test_without_a_stitched_map_the_3d_top_down_view_is_used():
+    """The live case: the stitch failed on a short night video, the 3D reconstruction finished."""
+    store = {"5/images/7/vggt/output/orthomosaic_approx.png": b"3d"}
+    with patch("core.azure.blob.service_client", return_value=_service(store)):
+        assert chat_refine._orthomosaic_bytes(CFG, 5, "7") == (chat_refine.VGGT_ORTHO_LABEL, b"3d")
+    with patch("core.azure.blob.service_client", return_value=_service({})):
+        assert chat_refine._orthomosaic_bytes(CFG, 5, "7")[1] is None
 
 
 # ----- refine ----------------------------------------------------------------

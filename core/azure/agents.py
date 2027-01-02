@@ -410,6 +410,21 @@ def _local_rag_answer(query_text, hits, scene, deadline, looks=None,
         return None
 
 
+def _map_answer(query_text, account_id, video_id, deadline) -> Optional[dict]:
+    """An answer from the orthomosaic when the question asks for it (core/local_rag/map_answer.py)."""
+    if not video_id or not str(video_id).isdigit():
+        return None
+    try:
+        from core.local_rag import map_answer
+
+        if not map_answer.wanted(query_text):
+            return None
+        return map_answer.answer(query_text, account_id, video_id, deadline)
+    except Exception as exc:  # noqa: BLE001 - chat answers as before
+        logger.warning("map answer unavailable: %s", type(exc).__name__)
+        return None
+
+
 def _tracking_report(query_text, account_id, video_id) -> Optional[str]:
     """The video's vehicle tracking summary for a vehicle question, or None."""
     if not video_id:
@@ -1023,6 +1038,16 @@ class FoundryAgents:
         team_deadline = deadline - min(_CONSOLIDATION_RESERVE_SECONDS, _CHAT_TURN_MAX_SECONDS / 2)
         use_scene = bool(video_id) and str(video_id).isdigit() and _vggt_enabled()
 
+        mapped = _map_answer(query_text, account_id, video_id, deadline)
+        if mapped:
+            # The user asked for the orthomosaic: answered (and measured) on it, not on keyframes.
+            if media is not None:
+                media["answeredFromMap"] = True
+                media["usedKinds"] = ["orthomosaic"]
+                if mapped.get("imageUrl"):
+                    media["imageUrl"] = mapped["imageUrl"]
+            return mapped["text"]
+
         if not search_service_up(self.config):
             # Every team member depends on Azure AI Search; don't wait on them. Answer from the
             # stored 3D map: the object the question names, else an overview of the video,
@@ -1052,6 +1077,8 @@ class FoundryAgents:
                     if media is not None and looks:
                         # Counted in the keyframe images themselves; see chat_refine.refine().
                         media["fromKeyframeImages"] = True
+                    if media is not None:
+                        media["usedKinds"] = ["frame_docs:local"]  # for the stale note
                     return text
             if not answer:
                 return (_SEARCH_DOWN_ASK_OBJECT_MESSAGE if self._has_scene_map(account_id, video_id)

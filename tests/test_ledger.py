@@ -29,9 +29,10 @@ class FakeContainer:
         self.fail_deletes = 0
         self.fail_uploads = False
         self.props_error = None
+        self.times = {}  # name -> last_modified
 
     def list_blobs(self, name_starts_with=""):
-        return [SimpleNamespace(name=n, size=s) for n, s in sorted(self.blobs.items())
+        return [SimpleNamespace(name=n, size=s, last_modified=self.times.get(n)) for n, s in sorted(self.blobs.items())
                 if n.startswith(name_starts_with)]
 
     def delete_blob(self, name, delete_snapshots=None):
@@ -547,3 +548,131 @@ class SnapshotTests(LedgerFixture):
         text = out.getvalue()
         assert "tracks: {'tracks': 1, 'points': 3}" in text and "zones: {'skipped': 'no snapshot'}" in text
         assert ObjectTrack.objects.filter(video=self.video).count() == 1
+
+
+# ----- staleness (step 3) -----------------------------------------------------------------------
+class StalenessTests(LedgerFixture):
+    def _state(self, kind, variant=""):
+        return VideoArtifact.objects.get(account_id="5", video_pk=self.video.pk, kind=kind, variant=variant)
+
+    def _built(self):
+        v = self.video.pk
+        ledger.record("5", v, "corners", "c/")
+        ledger.record("5", v, "reconstruction", "vggt/")
+        ledger.record("5", v, "tracks", "videos_objecttrack", store="db")
+        ledger.record("5", v, "heatmap", "h.png", variant="activity")
+        ledger.record("5", v, "frame_docs", "dvsa_frame_docs", store="pgvector", variant="local")
+        ledger.record("5", v, "keyframes", "frame")
+
+    def test_rebuilding_a_reconstruction_marks_tracks_heatmaps_and_frame_docs_stale(self):
+        self._built()
+        ledger.record("5", self.video.pk, "reconstruction", "vggt/")
+        assert self._state("reconstruction").state == "ready"
+        tracks = self._state("tracks")
+        assert tracks.state == "stale" and tracks.stale_because["input"] == "reconstruction"
+        heat = self._state("heatmap", "activity")
+        assert heat.state == "stale" and heat.stale_because["input"] == "tracks"
+        assert heat.stale_because["outOfDate"] is True
+        assert self._state("frame_docs", "local").state == "stale"
+        assert self._state("keyframes").state == "ready" and self._state("corners").state == "ready"
+
+    def test_rerunning_the_dependent_clears_its_mark(self):
+        self._built()
+        ledger.record("5", self.video.pk, "reconstruction", "vggt/")
+        ledger.record("5", self.video.pk, "tracks", "videos_objecttrack", store="db")
+        tracks = self._state("tracks")
+        assert tracks.state == "ready" and tracks.stale_because == {}
+        # The heatmap was made from the old tracks, so the new tracks mark it directly.
+        assert self._state("heatmap", "activity").stale_because["input"] == "tracks"
+
+    def test_a_first_build_marks_what_was_made_without_it(self):
+        """Video 9/6: tracked before its reconstruction existed, so the track had no link to it."""
+        ledger.record("5", self.video.pk, "tracks", "videos_objecttrack", store="db")
+        assert self._state("tracks").depends_on.count() == 0
+        ledger.record("5", self.video.pk, "reconstruction", "vggt/")
+        assert self._state("tracks").state == "stale"
+        assert self._state("tracks").depends_on.count() == 0  # the table, not a link, said so
+
+    def test_something_built_after_its_input_is_left_alone(self):
+        ledger.record("5", self.video.pk, "reconstruction", "vggt/")
+        ledger.record("5", self.video.pk, "tracks", "videos_objecttrack", store="db")
+        ledger.record("5", self.video.pk, "zones", "videos_zone", store="db")
+        assert self._state("tracks").state == "ready" and self._state("zones").state == "ready"
+
+    def test_new_corner_frames_leave_the_reconstruction_alone(self):
+        """The corner frames are a side stage; the reconstruction is built from its own keyframes."""
+        self._built()
+        ledger.record("5", self.video.pk, "corners", "c/")
+        assert VideoArtifact.objects.filter(state="stale").count() == 0
+        assert self._state("reconstruction").depends_on.count() == 0
+
+    def test_backfill_keeps_a_stale_mark_and_marks_nothing_itself(self):
+        self._built()
+        ledger.record("5", self.video.pk, "reconstruction", "vggt/")
+        ledger.backfill(CONFIG, self.video)
+        assert self._state("tracks").state == "stale"
+        assert self._state("reconstruction").state == "ready"
+
+    def test_backfill_finds_tracks_older_than_the_reconstruction_by_blob_time(self):
+        import datetime as dt
+
+        v, t0 = self.video.pk, dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc)
+        self.container.times.update({
+            f"5/images/{v}/vehicles/thumbs/track_001.jpg": t0,
+            f"5/images/{v}/vehicles/vehicles_tracking.json": t0,
+            f"5/images/{v}/vggt/manifest.json": t0 + dt.timedelta(days=2),
+            f"5/images/{v}/vggt/output/occupancy_grid.png": t0 + dt.timedelta(days=2)})
+        out = ledger.backfill(CONFIG, self.video)
+        tracks = self._state("tracks")
+        assert tracks.state == "stale" and tracks.stale_because["input"] == "reconstruction"
+        assert tracks.built_at == t0
+        assert any("tracks" in s for s in out["stale"])
+        assert ledger.freshness("5", v, "tracks")["staleBecause"].startswith(
+            "the 3D reconstruction changed on 2026-12-03 00:00 UTC")
+
+    def test_backfill_ignores_what_a_map_search_writes_later(self):
+        import datetime as dt
+
+        v, t0 = self.video.pk, dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc)
+        later = t0 + dt.timedelta(days=30)
+        self.container.blobs.update({f"5/images/{v}/vggt/vggt_slam.json": 2,
+                                     f"5/images/{v}/vggt/output/railway_track/result.json": 2,
+                                     f"5/images/{v}/vggt/orthomosaic_choice.json": 2})
+        self.container.times.update({
+            f"5/images/{v}/vggt/manifest.json": t0, f"5/images/{v}/vggt/output/occupancy_grid.png": t0,
+            f"5/images/{v}/vggt/vggt_slam.json": later, f"5/images/{v}/vggt/orthomosaic_choice.json": later,
+            f"5/images/{v}/vggt/output/railway_track/result.json": later})
+        ledger.backfill(CONFIG, self.video)
+        assert self._state("reconstruction").built_at == t0
+
+    def test_freshness_and_chat_note(self):
+        self._built()
+        v = self.video.pk
+        assert ledger.freshness("5", v, "tracks") == {} and ledger.stale_note("5", v, ["tracks"]) is None
+        ledger.record("5", v, "reconstruction", "vggt/")
+        assert ledger.freshness("5", v, "tracks")["stale"] is True
+        assert ledger.freshness("5", v, "frame_docs", "azure") == {}
+        note = ledger.stale_note("5", v, ["tracks", "frame_docs:local", "reconstruction"])
+        assert note.startswith("Note: the vehicle tracks may be out of date")
+        assert "re-run vehicle tracking" in note and "keyframe search index" in note
+        assert "3D reconstruction may be" not in note
+
+    def test_object_list_reports_stale_tracks(self):
+        ledger.record("5", self.video.pk, "tracks", "videos_objecttrack", store="db")
+        with override_settings(DVSA_OBJECTS_STORE="true"):
+            fresh = self.client.get("/api/v1/videos/objects/", {"account_id": "5", "video_id": self.video.pk})
+            ledger.record("5", self.video.pk, "reconstruction", "vggt/")
+            stale = self.client.get("/api/v1/videos/objects/", {"account_id": "5", "video_id": self.video.pk})
+        assert fresh.status_code == 200 and "stale" not in fresh.json()
+        assert stale.json()["stale"] is True and "3D reconstruction" in stale.json()["staleBecause"]
+
+    def test_chat_adds_the_note_only_when_stale(self):
+        from apps.videos.views import _stale_note
+
+        ledger.record("5", self.video.pk, "tracks", "videos_objecttrack", store="db")
+        q = "how many cars are parked?"
+        assert _stale_note(q, "5", str(self.video.pk), {}) is None
+        ledger.record("5", self.video.pk, "reconstruction", "vggt/")
+        assert "vehicle tracks" in _stale_note(q, "5", str(self.video.pk), {})
+        assert _stale_note("what colour is the roof?", "5", str(self.video.pk), {}) is None
+        assert _stale_note(q, "5", None, {}) is None
