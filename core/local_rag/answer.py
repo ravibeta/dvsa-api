@@ -116,10 +116,14 @@ def gather(question: str, account_id, video_id, deadline: float) -> List[Dict[st
     try:
         queries, place = plan(question, deadline)
         hits = retrieve(account_id, video_id, queries)
+        from .indexer import is_extracted  # noqa: PLC0415
+
         if place and look.wanted(question):
             # The keyframes of the place itself are the ones to inspect for a count ("cars on
-            # the garage roof": every caption has cars, only the garage frames matter).
-            hits = _mark_place_frames(account_id, video_id, place, hits)
+            # the garage roof": every caption has cars, only the garage frames matter). Extracted
+            # frames have no 3D map to ask.
+            hits = _mark_place_frames(account_id, video_id, place, hits,
+                                      use_map=not any(is_extracted(h["frame"]) for h in hits))
         return hits
     except Exception as exc:  # noqa: BLE001 - the 3D map answer still stands
         logger.warning("local rag: retrieval failed: %s", type(exc).__name__)
@@ -148,14 +152,15 @@ def _place_frames_from_map(account_id, video_id, place: str, n: int) -> List[str
     return frames[:n]
 
 
-def _mark_place_frames(account_id, video_id, place: str, hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _mark_place_frames(account_id, video_id, place: str, hits: List[Dict[str, Any]],
+                       use_map: bool = True) -> List[Dict[str, Any]]:
     """Add the place's keyframes to ``hits`` marked ``look``: the 3D map's best ones first, else
     the caption search for the place."""
     from . import store  # noqa: PLC0415
 
     n = int(_number("DVSA_LOCAL_RAG_LOOK_FRAMES", 3))
     have = {h["frame"]: h for h in hits}
-    frames = _place_frames_from_map(account_id, video_id, place, n)
+    frames = _place_frames_from_map(account_id, video_id, place, n) if use_map else []
     rows = store.get(account_id, video_id, frames) if frames else []
     if rows:
         for rank, row in enumerate(rows):

@@ -287,8 +287,13 @@ def test_pipeline_writes_browser_playable_mp4_and_report(scene_video, tmp_path):
     info = probe_video(str(out))
     src = probe_video(scene_video)
     assert (info.width, info.height) == (640, 360)
-    assert abs(info.duration_s - src.duration_s) <= 1.5 / src.fps_nominal
+    # The source's timing, then the 2 s closing card with the run's totals.
+    assert abs(info.duration_s - (src.duration_s + 2.0)) <= 1.5 / src.fps_nominal
     assert rep["output"]["codec"] == "h264" and rep["output"]["browser_playable"]
+    rep_none = _run(scene_video, tmp_path / "plain", summary_s=0)  # no card: the source's duration
+    assert abs(probe_video(str(tmp_path / "plain" / "vehicles_tracked.mp4")).duration_s
+               - src.duration_s) <= 1.5 / src.fps_nominal
+    assert rep_none["output"]["frames_written"] == rep["output"]["frames_written"] - 60
     saved = json.loads((tmp_path / "out" / "vehicles_tracking.json").read_text())
     assert saved["vehicles"]["by_class"]["car"] == 2
     assert rep["video"]["frames_processed"] == 60  # 4 s at 15 fps

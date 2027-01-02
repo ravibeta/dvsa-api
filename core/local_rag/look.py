@@ -63,17 +63,21 @@ def wanted(question: str) -> bool:
 
 
 def _label(hit: Dict[str, Any]) -> str:
+    from .indexer import is_extracted  # noqa: PLC0415
+
     digits = re.findall(r"\d+", hit["frame"])
-    label = f"keyframe {int(digits[-1])}" if digits else hit["frame"]
+    word = "frame" if is_extracted(hit["frame"]) else "keyframe"
+    label = f"{word} {int(digits[-1])}" if digits else hit["frame"]
     return label + (f" ({hit['t']:.1f} s into the flight)" if hit.get("t") is not None else "")
 
 
 def _images(account_id, video_id, frames: List[str]) -> List[Optional[bytes]]:
-    """The stored keyframe JPEGs (full size), ``None`` for one that can't be read."""
+    """The stored keyframe (or extracted frame) JPEGs, full size; ``None`` for one that can't be read."""
     from apps.videos import vggt_slam  # noqa: PLC0415
     from core.azure.config import AzureEnvironmentConfig  # noqa: PLC0415
 
     from . import captions  # noqa: PLC0415
+    from .indexer import is_extracted  # noqa: PLC0415
 
     config = AzureEnvironmentConfig.from_settings()
     container = captions._container(config)
@@ -81,7 +85,9 @@ def _images(account_id, video_id, frames: List[str]) -> List[Optional[bytes]]:
     out = []
     for frame in frames:
         try:
-            out.append(container.get_blob_client(f"{prefix}/data/keyframes/{frame}.jpg").download_blob().readall())
+            name = (f"{account_id}/images/{video_id}/{frame}.jpg" if is_extracted(frame)
+                    else f"{prefix}/data/keyframes/{frame}.jpg")
+            out.append(container.get_blob_client(name).download_blob().readall())
         except Exception as exc:  # noqa: BLE001 - skip a keyframe that can't be read
             logger.warning("local rag look: keyframe %s unreadable: %s", frame, type(exc).__name__)
             out.append(None)

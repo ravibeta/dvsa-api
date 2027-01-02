@@ -329,7 +329,7 @@ def _agents(monkeypatch, scene=SCENE):
 
 def test_search_down_uses_local_answer_with_scene_image(monkeypatch):
     a = _agents(monkeypatch)
-    monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x: [{"frame": "f3", "content": "pool", "t": 1.6}])
+    monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x, **k: [{"frame": "f3", "content": "pool", "t": 1.6}])
     seen = {}
 
     def local_answer(q, hits, scene, deadline, looks=None, *_ids):
@@ -347,7 +347,7 @@ def test_search_down_uses_local_answer_with_scene_image(monkeypatch):
 
 def test_search_down_without_looks_leaves_the_qwen_pass_on(monkeypatch):
     a = _agents(monkeypatch)
-    monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x: [{"frame": "f3", "content": "pool", "t": 1.6}])
+    monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x, **k: [{"frame": "f3", "content": "pool", "t": 1.6}])
     monkeypatch.setattr(agents_mod, "_local_rag_look", lambda *x: [])
     monkeypatch.setattr(agents_mod, "_local_rag_answer", lambda *x: "LOCAL ANSWER")
     media = {}
@@ -357,7 +357,7 @@ def test_search_down_without_looks_leaves_the_qwen_pass_on(monkeypatch):
 
 def test_search_down_keeps_scene_answer_when_local_has_nothing(monkeypatch):
     a = _agents(monkeypatch)
-    monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x: [])
+    monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x, **k: [])
     called = mock.Mock()
     monkeypatch.setattr(agents_mod, "_local_rag_answer", called)
     assert a.synthesize_from_chat_agent("is there a pool?", "1", "4") == SCENE["text"]
@@ -366,7 +366,7 @@ def test_search_down_keeps_scene_answer_when_local_has_nothing(monkeypatch):
 
 def test_search_down_keeps_scene_answer_when_local_answer_fails(monkeypatch):
     a = _agents(monkeypatch)
-    monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x: [{"frame": "f", "content": "c", "t": 0}])
+    monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x, **k: [{"frame": "f", "content": "c", "t": 0}])
     monkeypatch.setattr(agents_mod, "_local_rag_answer", lambda *x: None)
     assert a.synthesize_from_chat_agent("is there a pool?", "1", "4") == SCENE["text"]
 
@@ -480,7 +480,7 @@ def test_search_down_local_answer_with_overview_attaches_no_image(monkeypatch):
     a = _agents(monkeypatch, scene=None)
     overview = {"text": "This 50 s drone flight ...", "image_url": "https://sa/orthomosaic.png?sig=x"}
     monkeypatch.setattr(a, "_scene_overview", lambda *x: overview)
-    monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x: [{"frame": "f3", "content": "pool", "t": 1.6}])
+    monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x, **k: [{"frame": "f3", "content": "pool", "t": 1.6}])
     monkeypatch.setattr(agents_mod, "_local_rag_look", lambda *x: [])
     seen = {}
     monkeypatch.setattr(agents_mod, "_local_rag_answer",
@@ -493,7 +493,7 @@ def test_search_down_local_answer_with_overview_attaches_no_image(monkeypatch):
 def test_search_down_3d_search_gets_most_of_the_turn(monkeypatch):
     """Only a short reserve is held back from the 3D search for writing the local answer."""
     a = _agents(monkeypatch)
-    monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x: [{"frame": "f3", "content": "pool", "t": 1.6}])
+    monkeypatch.setattr(agents_mod, "_local_rag_hits", lambda *x, **k: [{"frame": "f3", "content": "pool", "t": 1.6}])
     monkeypatch.setattr(agents_mod, "_local_rag_look", lambda *x: [])
     monkeypatch.setattr(agents_mod, "_local_rag_answer", lambda *x: "LOCAL ANSWER")
     waits = []

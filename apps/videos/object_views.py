@@ -408,3 +408,76 @@ class ZoneDetailAPIView(_StoreOn, APIView):
         zone.delete()
         _snapshot_zones(video)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+# ----- catalog (docs/object_store_plan.md §3.1, step 4) ------------------------------------------
+
+CATALOG_LINK_HOURS = 24
+_DB_KINDS = ("tracks", "zones")  # rows in the object store, left out while it is off
+
+
+def _is_file(row) -> bool:
+    """A single blob (a link can be made), not a folder such as ``vggt/`` or the ``frame`` prefix."""
+    import re  # noqa: PLC0415
+
+    return row.store == "blob" and bool(re.search(r"\.[A-Za-z0-9]{2,5}$", row.location or ""))
+
+
+class VideoCatalogAPIView(APIView):
+    """``GET /videos/<id>/catalog/``: every artifact one of the caller's videos has.
+
+    One entry per artifact: kind, variant, state (ready / stale / failed), when it was built, why
+    it is stale, where it is stored, and a read link for a single stored file. ``<id>`` is the
+    account video's id (the ``video_id`` of the other endpoints). Another account's video is not
+    found. With the object store off, its tracks and zones are left out.
+    """
+
+    permission_classes = [permissions.IsAuthenticated, IsAccountOwner]
+
+    def get(self, request, pk):
+        from . import ledger, object_store  # noqa: PLC0415
+
+        entity = VideoEntity.objects.filter(pk=pk, account_id=str(request.user.pk)).first()
+        if entity is None:
+            return _error("video not found", status.HTTP_404_NOT_FOUND)
+        store_on = object_store.enabled()
+        rows = sorted(ledger.artifacts(entity.account_id, entity.pk), key=lambda r: (r.kind, r.variant))
+        links = _Links()
+        items = []
+        for row in rows:
+            if row.kind in ("snapshot",) or (not store_on and row.kind in _DB_KINDS):
+                continue
+            item = {"kind": row.kind, "variant": row.variant,
+                    "name": ledger.NAMES.get(row.kind, row.kind.replace("_", " ")), "state": row.state,
+                    "store": row.store, "location": row.location, "items": row.items, "sizeBytes": row.size_bytes,
+                    "builtAt": row.built_at.isoformat() if row.built_at else None, "producer": row.producer,
+                    "dependsOn": sorted(ledger._inputs(row)), "stale": False}  # what staleness follows
+            item.update(ledger.freshness(entity.account_id, entity.pk, row.kind, row.variant))
+            if _is_file(row):
+                item["url"] = links.url(row.location)
+            items.append(item)
+        return Response({"account_id": str(entity.account_id), "video_id": entity.pk, "objectStore": store_on,
+                         "count": len(items), "stale": sum(1 for i in items if i["stale"]), "artifacts": items})
+
+
+class _Links:
+    """Read links for catalog files; None when storage isn't configured."""
+
+    def __init__(self):
+        self._config, self._tried = None, False
+
+    def url(self, blob_name: str) -> Optional[str]:
+        try:
+            if not self._tried:
+                self._tried = True
+                from core.azure.config import AzureEnvironmentConfig  # noqa: PLC0415
+
+                self._config = AzureEnvironmentConfig.from_settings()
+            if self._config is None:
+                return None
+            from core.azure import blob as azure_blob  # noqa: PLC0415
+
+            return azure_blob.read_sas_for_blob(self._config, blob_name, ttl_hours=CATALOG_LINK_HOURS)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("catalog: link unavailable: %s", type(exc).__name__)
+            return None

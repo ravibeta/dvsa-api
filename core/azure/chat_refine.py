@@ -191,7 +191,7 @@ def is_status_message(draft: str) -> bool:
 
     text = (draft or "").strip()
     starts = (agents._SEARCH_DOWN_MESSAGE, agents._SCENE_STILL_RUNNING_MESSAGE,
-              "I could not get an answer to that question.")
+              "I could not get an answer to that question.", *agents._FRAMES_MESSAGES.values())
     return any(text.startswith(s) for s in starts)
 
 

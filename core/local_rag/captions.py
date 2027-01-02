@@ -43,9 +43,10 @@ def keyframe_ids(manifest: Dict) -> List[str]:
     return sorted(ids)
 
 
-def load(config, prefix: str) -> Dict:
+def load(config, prefix: str, path: Optional[str] = None) -> Dict:
+    """Stored captions at ``{prefix}/{CAPTIONS}`` (or ``path``) for the current model and prompt."""
     try:
-        blob = _container(config).get_blob_client(f"{prefix}/{CAPTIONS}")
+        blob = _container(config).get_blob_client(path or f"{prefix}/{CAPTIONS}")
         if blob.exists():
             data = json.loads(blob.download_blob().readall())
             if data.get("model") == caption_model() and data.get("prompt_version") == PROMPT_VERSION:
@@ -55,10 +56,10 @@ def load(config, prefix: str) -> Dict:
     return {"model": caption_model(), "prompt_version": PROMPT_VERSION, "frames": {}}
 
 
-def _save(config, prefix: str, data: Dict) -> None:
+def _save(config, prefix: str, data: Dict, path: Optional[str] = None) -> None:
     from azure.storage.blob import ContentSettings  # noqa: PLC0415
 
-    _container(config).get_blob_client(f"{prefix}/{CAPTIONS}").upload_blob(
+    _container(config).get_blob_client(path or f"{prefix}/{CAPTIONS}").upload_blob(
         json.dumps(data, indent=1).encode("utf-8"), overwrite=True,
         content_settings=ContentSettings(content_type="application/json"))
 
@@ -89,14 +90,23 @@ def caption_keyframes(config, prefix: str, manifest: Dict,
                       progress: Optional[Callable[[int, int], None]] = None,
                       captioner: Callable[[bytes], str] = caption_frame) -> Dict[str, str]:
     """``{frame_id: caption}`` for every keyframe, captioning only the ones not stored yet."""
-    data = load(config, prefix)
+    blobs = {f: f"{prefix}/data/keyframes/{f}.jpg" for f in keyframe_ids(manifest)}
+    return caption_blobs(config, prefix, blobs, progress=progress, captioner=captioner)
+
+
+def caption_blobs(config, prefix: str, blobs: Dict[str, str],
+                  progress: Optional[Callable[[int, int], None]] = None,
+                  captioner: Callable[[bytes], str] = caption_frame, path: Optional[str] = None) -> Dict[str, str]:
+    """``{frame_id: caption}`` for each ``{frame_id: blob name}``, captioning only the ones not
+    stored yet; the captions are kept at ``{prefix}/{CAPTIONS}`` (or ``path``)."""
+    data = load(config, prefix, path)
     frames: Dict[str, str] = data["frames"]
-    ids = keyframe_ids(manifest)
+    ids = sorted(blobs)
     todo = [f for f in ids if f not in frames]
     container = _container(config)
     for done, frame in enumerate(todo, start=1):
         try:
-            image = container.get_blob_client(f"{prefix}/data/keyframes/{frame}.jpg").download_blob().readall()
+            image = container.get_blob_client(blobs[frame]).download_blob().readall()
             frames[frame] = captioner(image)
         except Exception as exc:  # noqa: BLE001 - one bad frame never stops the run
             logger.info("local rag: caption failed for %s: %s", frame, type(exc).__name__)
@@ -104,7 +114,7 @@ def caption_keyframes(config, prefix: str, manifest: Dict,
         if progress:
             progress(len(ids) - len(todo) + done, len(ids))
         if done % SAVE_EVERY == 0:
-            _save(config, prefix, data)
+            _save(config, prefix, data, path)
     if todo:
-        _save(config, prefix, data)
+        _save(config, prefix, data, path)
     return {f: frames.get(f, "") for f in ids}

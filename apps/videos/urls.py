@@ -14,6 +14,8 @@ urlpatterns = [
     path('', views.VideoListCreateView.as_view(), name='video_list'),
     path('<int:pk>/', views.VideoRetrieveUpdateDestroyView.as_view(), name='video_detail'),
     path('<int:pk>/process/', views.VideoProcessView.as_view(), name='video_process'),
+    # Artifact ledger: everything one account video has (docs/object_store_plan.md §3.1, step 4).
+    path('<int:pk>/catalog/', object_views.VideoCatalogAPIView.as_view(), name='video-catalog'),
     # Ported account-scoped pipeline endpoints.
     path('upload-video/', views.VideoUploadAPIView.as_view(), name='upload-video'),
     path('chat/', views.ChatAPIView.as_view(), name='chat'),

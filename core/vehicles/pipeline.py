@@ -2,8 +2,10 @@
 
 One sequential pass over the video. Detection runs on frames chosen by timestamp
 (:class:`~core.vehicles.video_io.FrameSelector`); every source frame in the processed range is
-written to the output MP4 with the latest annotations, so the output keeps the source's duration
-and playback speed. Outputs in ``out_dir``: ``vehicles_tracked.mp4`` and ``vehicles_tracking.json``.
+written to the output MP4 with the latest annotations, so the output keeps the source's timing and
+playback speed. A closing card (``summary_s`` seconds) then shows the whole run's totals, since the
+on-frame panel counts only the vehicles in its own frame. Outputs in ``out_dir``:
+``vehicles_tracked.mp4`` and ``vehicles_tracking.json``.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ import numpy as np
 from .activity import MOVING, STATES, STATIONARY, UNKNOWN, ActivityConfig, TrackActivity
 from .detector import VEHICLE_CLASSES, VehicleDetector
 from .motion import CameraMotionEstimator, apply_h, transform_boxes
-from .render import PanelInfo, VehicleDraw, draw_frame
+from .render import PanelInfo, VehicleDraw, draw_frame, draw_summary
 from .tracker import Track, TrackerConfig, VehicleTracker
 from .video_io import FrameSelector, Mp4Writer, even_size, iter_frames, probe_video
 
@@ -40,6 +42,7 @@ class VehiclePipelineConfig:
     render_scale: float = 1.0
     max_render_edge: int = 1920
     trail_s: float = 2.0
+    summary_s: float = 2.0  # closing card with the run's totals; <= 0 = none
     trajectory_hz: float = 5.0
     ffmpeg: Optional[str] = None
     include_frames: bool = False  # add per-processed-frame counts to the report (debugging)
@@ -108,6 +111,7 @@ def run_vehicle_pipeline(video_path: str, out_dir: str, cfg: VehiclePipelineConf
     camera_failures = 0
     peak = (0, None)
     next_progress = 0.0
+    last_frame = None
 
     t0 = time.perf_counter()
     try:
@@ -189,7 +193,7 @@ def run_vehicle_pipeline(video_path: str, out_dir: str, cfg: VehiclePipelineConf
                 writer.write(pending, t - t_first)
             panel.t, panel.frame = t - t_first, idx
             pending = draw_frame(frame, items, panel, (writer.w, writer.h))
-            last_t = t
+            last_frame, last_t = frame, t
             t0 = lap("render_encode", t0)
             if progress is not None and t - t_first >= next_progress:
                 progress(t - t_first, planned)
@@ -198,18 +202,25 @@ def run_vehicle_pipeline(video_path: str, out_dir: str, cfg: VehiclePipelineConf
 
         if t_first is None:
             raise ValueError("no frames in the requested time range")
-        writer.write(pending, last_t - t_first + 1.0 / info.fps_nominal)
+        t_end = last_t - t_first + 1.0 / info.fps_nominal
+        writer.write(pending, t_end)
+
+        tracks = tracker.finalize()
+        if observer is not None:
+            observer.on_finish(tracks, state_log, t_first)
+        report = _build_report(info, cfg, tracks, state_log, frames_out, np.array(proc_times) - t_first,
+                               t_first, last_t, n_decoded, peak, camera_failures)
+        if cfg.summary_s and cfg.summary_s > 0:
+            t0 = time.perf_counter()
+            card = draw_summary(last_frame, report["vehicles"], t_end, (writer.w, writer.h))
+            writer.write(card, t_end + cfg.summary_s)
+            lap("render_encode", t0)
     finally:
         if writer is not None:
             t0 = time.perf_counter()
             writer.close()
             lap("render_encode", t0)
 
-    tracks = tracker.finalize()
-    if observer is not None:
-        observer.on_finish(tracks, state_log, t_first)
-    report = _build_report(info, cfg, tracks, state_log, frames_out, np.array(proc_times) - t_first,
-                           t_first, last_t, n_decoded, peak, camera_failures)
     report["models"] = {
         "detector": detector.describe() if hasattr(detector, "describe") else {},
         "tracker": {"algorithm": "ByteTrack-style two-stage association in the camera-compensated ground "
