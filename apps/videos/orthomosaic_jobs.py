@@ -112,7 +112,55 @@ def status(account_id, video_pk, config: Optional[AzureEnvironmentConfig] = None
         state["state"] = COMPLETED
     if url:
         state["downloadUrl"] = url
+    for holder in (state, state.get("lastAttempt") or {}):
+        if holder.get("reason") and "reasonCode" not in holder:
+            # Recorded before reasons were worded for users: it may hold a server path.
+            code = "unavailable" if holder.get("unavailable") else "failed"
+            holder["reason"], holder["reasonCode"] = REASONS[code], code
+    if url:
+        from . import ledger  # noqa: PLC0415
+
+        state.update(ledger.freshness(account_id, video_pk, "orthomosaic"))
     return state
+
+
+# What a user sees when a build fails. The raw error, with its server paths, goes to the log only.
+REASONS = {
+    "features": ("The map couldn't be stitched: the frames don't overlap enough or show too few "
+                 "recognisable features{frames}. Longer, slower flights in good light work better."),
+    "memory": "The map ran out of memory while stitching. Try again when fewer jobs are running.",
+    "unavailable": "Stitched maps aren't available on this server.",
+    "no_source": "This video has no source file to build a map from.",
+    "failed": "The map couldn't be built. Try again; if it fails again, the video may be too short "
+              "or too dark to stitch.",
+}
+
+
+def _log_tail(work_dir: Optional[str], size: int = 65536) -> str:
+    path = os.path.join(work_dir or "", "project", "reconstruction.log")
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, os.path.getsize(path) - size))
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def public_reason(exc: BaseException, work_dir: Optional[str], unavailable: bool) -> Dict[str, str]:
+    """``{"reason", "reasonCode"}`` for a failed build, in words a user can act on."""
+    import re  # noqa: PLC0415
+
+    if unavailable:
+        return {"reason": REASONS["unavailable"], "reasonCode": "unavailable"}
+    text = str(exc)
+    if "exited with 137" in text or "memory exhaustion" in text:
+        return {"reason": REASONS["memory"], "reasonCode": "memory"}
+    log = _log_tail(work_dir)
+    if "could not process this dataset" in log:
+        found = re.findall(r"Found (\d+) usable images", log)
+        frames = f" (only {found[-1]} frames were usable)" if found else ""
+        return {"reason": REASONS["features"].format(frames=frames), "reasonCode": "features"}
+    return {"reason": REASONS["failed"], "reasonCode": "failed"}
 
 
 def _semaphore() -> threading.BoundedSemaphore:
@@ -145,7 +193,7 @@ def _build(account_id, video_pk, video_path, work_dir, opts, config):
                 raise
             logger.warning("orthomosaic for video %s with flight-record priors failed, retrying "
                            "without them: %s", video_pk, exc)
-            reason = f"the build with flight-record positions failed ({str(exc)[:200]})"
+            reason = "the build with flight-record positions failed"
     jpeg, report = ortho.build_orthomosaic(video_path, work_dir, **opts)
     return jpeg, report, {"priors": "none", "priorsReason": reason}
 
@@ -197,7 +245,8 @@ def run_job(account_id, video_pk, source_url: str) -> Dict[str, Any]:
         unavailable = type(exc).__name__ == "OrthomosaicUnavailable" or "Docker" in str(exc)
         logger.warning("orthomosaic for video %s %s: %s", video_pk,
                        "unavailable" if unavailable else "failed", exc)
-        return _set_state(account_id, video_pk, FAILED, reason=str(exc)[:500], unavailable=unavailable)
+        return _set_state(account_id, video_pk, FAILED, unavailable=unavailable,
+                          **public_reason(exc, work_dir, unavailable))
     finally:
         for path, is_dir in ((None if persistent else video_path, False), (None if persistent else work_dir, True)):
             if path and os.path.exists(path):
@@ -217,7 +266,7 @@ def start_job(account_id, video_pk, source_url: Optional[str], *, force: bool = 
     running. With ``wait=True`` the job runs inline and the final state is returned.
     """
     if not source_url:
-        return {"state": FAILED, "reason": "no source video url"}
+        return {"state": FAILED, "reason": REASONS["no_source"], "reasonCode": "no_source"}
     key = (str(account_id), str(video_pk))
     if not force:
         current = status(account_id, video_pk, config)
@@ -236,5 +285,6 @@ def start_job(account_id, video_pk, source_url: Optional[str], *, force: bool = 
     except Exception as exc:  # noqa: BLE001
         with _guard:
             _active.discard(key)
-        return _set_state(account_id, video_pk, FAILED, reason=str(exc)[:500])
+        logger.warning("orthomosaic for video %s not started: %s", video_pk, exc)
+        return _set_state(account_id, video_pk, FAILED, **public_reason(exc, None, False))
     return get_state(account_id, video_pk)

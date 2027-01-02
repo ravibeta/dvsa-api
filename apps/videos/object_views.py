@@ -76,7 +76,12 @@ def _query(request):
         tracks, notes = oq.run(qs, q)
     except oq.QueryError as exc:
         return None, None, None, _error(str(exc))
-    return tracks, q, {**notes, **{k: (v.pk if hasattr(v, "pk") else v) for k, v in scope.items()}}, None
+    notes = {**notes, **{k: (v.pk if hasattr(v, "pk") else v) for k, v in scope.items()}}
+    if scope.get("video") is not None:
+        from . import ledger  # noqa: PLC0415
+
+        notes.update(ledger.freshness(scope["account_id"], scope["video"].pk, "tracks"))
+    return tracks, q, notes, None
 
 
 class ObjectStoreOff(APIException):

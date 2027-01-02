@@ -5,7 +5,8 @@ keyed on the object phrase pulled out of the question. That answer can be about
 the right thing yet miss what was asked ("how far", "what colour", "is it next
 to ..."). When the local ``qwen2.5vl:7b`` behind ``/baseline-test`` is up, this
 module hands it the question, that draft answer and the pictures the user is
-looking at — the chat reply's 3D-map image and the video's orthomosaic — and
+looking at — the chat reply's 3D-map image and the video's orthomosaic (or, without
+one, the 3D reconstruction's top-down view) — and
 asks for an answer to the question itself, grounded only in that material.
 
 Everything here degrades to "keep the draft": Qwen down, slow, empty or
@@ -99,19 +100,27 @@ def _fetch_url(url: str) -> Optional[bytes]:
         return None
 
 
-def _orthomosaic_bytes(config: AzureEnvironmentConfig, account_id, video_id) -> Optional[bytes]:
+ORTHO_LABEL = "an orthomosaic (stitched top-down aerial map) of the whole flight"
+VGGT_ORTHO_LABEL = "a top-down view of the whole flight, rendered from the video's 3D reconstruction"
+# The 3D reconstruction's top-down view, used when no stitched map exists (as the object store does).
+VGGT_ORTHO = "{account}/images/{video}/vggt/output/orthomosaic_approx.png"
+
+
+def _orthomosaic_bytes(config: AzureEnvironmentConfig, account_id, video_id) -> Tuple[str, Optional[bytes]]:
+    """``(label, bytes)`` of the stitched map, else the 3D reconstruction's top-down view."""
     from core.azure import blob as azure_blob  # noqa: PLC0415
     from core.azure.orthomosaic import orthomosaic_blob_name  # noqa: PLC0415
 
-    try:
-        client = azure_blob.service_client(config).get_blob_client(
-            container=config.input_container, blob=orthomosaic_blob_name(account_id, video_id))
-        if not client.exists():
-            return None
-        return client.download_blob().readall()
-    except Exception as exc:  # noqa: BLE001
-        logger.info("chat refine: orthomosaic not read: %s", type(exc).__name__)
-        return None
+    for label, name in ((ORTHO_LABEL, orthomosaic_blob_name(account_id, video_id)),
+                        (VGGT_ORTHO_LABEL, VGGT_ORTHO.format(account=account_id, video=video_id))):
+        try:
+            client = azure_blob.service_client(config).get_blob_client(
+                container=config.input_container, blob=name)
+            if client.exists():
+                return label, client.download_blob().readall()
+        except Exception as exc:  # noqa: BLE001
+            logger.info("chat refine: top-down map not read: %s", type(exc).__name__)
+    return ORTHO_LABEL, None
 
 
 def collect_images(config: AzureEnvironmentConfig, account_id, video_id,
@@ -123,8 +132,7 @@ def collect_images(config: AzureEnvironmentConfig, account_id, video_id,
         found.append(("a top-down view of the video's 3D map; bright areas mark where the "
                       "asked-about object was found", _fetch_url(image_url)))
     if video_id:
-        found.append(("an orthomosaic (stitched top-down aerial map) of the whole flight",
-                      _orthomosaic_bytes(config, account_id, video_id)))
+        found.append(_orthomosaic_bytes(config, account_id, video_id))
     images = []
     for label, data in found:
         small = shrink(data, max_side) if data else None

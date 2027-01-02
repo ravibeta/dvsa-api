@@ -924,6 +924,9 @@ def status(account_id, video_pk, config: Optional[AzureEnvironmentConfig] = None
         state["corners"] = corner_urls(config, account_id, video_pk)
     except Exception as exc:  # noqa: BLE001
         logger.info("corner frame lookup failed: %s", exc)
+    from . import ledger  # noqa: PLC0415
+
+    state.update(ledger.freshness(account_id, video_pk, "reconstruction"))
     return state
 
 

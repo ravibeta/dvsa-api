@@ -488,7 +488,31 @@ class ChatAPIView(APIView):
                 "downloadUrl": None, "refinedBy": "qwen" if refined else "none"}
         if refined:
             body["draftText"] = clean_answer(answer)
+        note = _stale_note(query_text, account_id, video_id, media)
+        if note:
+            body["text"] = f"{body['text']}\n\n{note}"
+            body["stale"] = True
         return Response(body, status=status.HTTP_200_OK)
+
+
+def _stale_note(query_text, account_id, video_id, media):
+    """Say so when the answer rests on an out-of-date artifact, instead of using it silently."""
+    if not video_id:
+        return None
+    try:
+        from core.azure import chat_tracking
+
+        from . import ledger
+
+        kinds = list(media.get("usedKinds") or [])
+        if media.get("imageUrl"):
+            kinds.append("reconstruction")  # the 3D map's heatmap is under the answer
+        if chat_tracking.wanted(query_text):
+            kinds.append("tracks")  # a vehicle question reads the tracks
+        return ledger.stale_note(account_id, video_id, kinds)
+    except Exception:  # noqa: BLE001
+        logger.exception("stale note failed")
+        return None
 
 
 def _guard_query(query_text):
