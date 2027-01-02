@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -72,9 +73,9 @@ def record(account_id, video_pk, kind: str, location: str, *, store: str = "blob
                 defaults["state"] = existing.state  # describing it again doesn't make it fresh
         row, _ = VideoArtifact.objects.update_or_create(**key, defaults=defaults)
         kinds = set(depends_on or ()) | set(inputs_of(kind, variant))
-        if kinds:
-            row.depends_on.set(VideoArtifact.objects.filter(
-                account_id=str(account_id), video_pk=int(video_pk), kind__in=kinds).exclude(pk=row.pk))
+        # Always set, so a link the table no longer lists is dropped.
+        row.depends_on.set(VideoArtifact.objects.filter(
+            account_id=str(account_id), video_pk=int(video_pk), kind__in=kinds).exclude(pk=row.pk) if kinds else [])
         if rebuilt:
             mark_dependents(row)
         return row
@@ -88,8 +89,9 @@ def record(account_id, video_pk, kind: str, location: str, *, store: str = "blob
 # What each artifact is built from, by kind (``kind:variant`` when the variants differ). One table,
 # so producers and the backfill agree, and a dependent recorded before its input existed (tracks
 # made before the reconstruction) is still marked when that input appears.
+# (The reconstruction is built from its own keyframes, under vggt/; the corner frames are a side
+# stage nothing reads.)
 INPUTS: Dict[str, Tuple[str, ...]] = {
-    "reconstruction": ("corners",),
     "orthomosaic": ("flight_log",),
     "tracks": ("orthomosaic", "reconstruction"),
     "heatmap": ("tracks",),
@@ -563,8 +565,9 @@ def backfill(config, entity) -> Dict[str, Any]:
         agg["items"] += 1
         agg["size"] += int(getattr(blob, "size", 0) or 0)
         modified = getattr(blob, "last_modified", None)
-        if rel.endswith("orthomosaic_choice.json"):
-            modified = None  # a cache written when the map is read, not when it is built
+        if rel.endswith("orthomosaic_choice.json") or rel == "vggt/vggt_slam.json" or re.match(
+                r"vggt/output/[^/]+/", rel):
+            modified = None  # a read cache, the manifest, a map search: written after the map was built
         if modified is not None and (agg["at"] is None or modified > agg["at"]):
             agg["at"] = modified  # built when its last file was written
     kinds = []

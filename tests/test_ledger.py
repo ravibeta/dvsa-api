@@ -599,6 +599,13 @@ class StalenessTests(LedgerFixture):
         ledger.record("5", self.video.pk, "zones", "videos_zone", store="db")
         assert self._state("tracks").state == "ready" and self._state("zones").state == "ready"
 
+    def test_new_corner_frames_leave_the_reconstruction_alone(self):
+        """The corner frames are a side stage; the reconstruction is built from its own keyframes."""
+        self._built()
+        ledger.record("5", self.video.pk, "corners", "c/")
+        assert VideoArtifact.objects.filter(state="stale").count() == 0
+        assert self._state("reconstruction").depends_on.count() == 0
+
     def test_backfill_keeps_a_stale_mark_and_marks_nothing_itself(self):
         self._built()
         ledger.record("5", self.video.pk, "reconstruction", "vggt/")
@@ -622,6 +629,21 @@ class StalenessTests(LedgerFixture):
         assert any("tracks" in s for s in out["stale"])
         assert ledger.freshness("5", v, "tracks")["staleBecause"].startswith(
             "the 3D reconstruction changed on 2026-12-03 00:00 UTC")
+
+    def test_backfill_ignores_what_a_map_search_writes_later(self):
+        import datetime as dt
+
+        v, t0 = self.video.pk, dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc)
+        later = t0 + dt.timedelta(days=30)
+        self.container.blobs.update({f"5/images/{v}/vggt/vggt_slam.json": 2,
+                                     f"5/images/{v}/vggt/output/railway_track/result.json": 2,
+                                     f"5/images/{v}/vggt/orthomosaic_choice.json": 2})
+        self.container.times.update({
+            f"5/images/{v}/vggt/manifest.json": t0, f"5/images/{v}/vggt/output/occupancy_grid.png": t0,
+            f"5/images/{v}/vggt/vggt_slam.json": later, f"5/images/{v}/vggt/orthomosaic_choice.json": later,
+            f"5/images/{v}/vggt/output/railway_track/result.json": later})
+        ledger.backfill(CONFIG, self.video)
+        assert self._state("reconstruction").built_at == t0
 
     def test_freshness_and_chat_note(self):
         self._built()

@@ -587,6 +587,17 @@ class TestRunJob:
         job.run(voxel_size=0.01, queries=["tree"])
         assert job.ran() == ["lift_and_fuse.py", "navigation_pipeline.py", "query_and_visualize.py"]
 
+    def test_a_map_search_is_not_a_rebuild(self, job):
+        """A search re-runs only its query stage; what was built from the map stays fresh."""
+        from apps.videos import ledger
+
+        with mock.patch.object(ledger, "record") as record:
+            job.run()
+            job.run(queries=["railway track"])
+            job.run(voxel_size=0.01, queries=["railway track"])
+        rebuilt = [c.kwargs["rebuilt"] for c in record.call_args_list if c.args[2] == "reconstruction"]
+        assert rebuilt == [True, False, True]
+
     def test_force_starts_over(self, job):
         job.run()
         job.ran()

@@ -854,10 +854,13 @@ def run_job(account_id, video_pk, source_url: str, *, voxel_size: Optional[float
             logger.info("vggt-slam for video %s completed (%s)", video_pk, prefix)
             from . import ledger  # noqa: PLC0415
 
+            # A map search re-runs the job but only its query stage: the map itself is unchanged, so
+            # it is described again without marking what was built from it.
+            rebuilt = any(not name.startswith("query:") for name in executed)
             ledger.record(account_id, video_pk, "reconstruction", f"{prefix}/", producer="vggt-slam",
                           params={k: v for k, v in manifest["params"].items() if k != "queries"},
                           items=sum(len(s.get("files") or []) for s in manifest["stages"].values()),
-                          depends_on=("corners",))
+                          rebuilt=rebuilt)
             return _set_state(account_id, video_pk, COMPLETED, blob_prefix=prefix,
                               urls=result_urls(config, account_id, video_pk, manifest))
     except Exception as exc:  # noqa: BLE001 - must never impact the rest of the system
