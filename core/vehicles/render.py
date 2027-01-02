@@ -1,4 +1,5 @@
-"""Draw tracked vehicles, movement states, trails and a live counts panel on video frames."""
+"""Draw tracked vehicles, movement states, trails and a live counts panel on video frames, and the
+closing card with the whole run's totals."""
 
 from __future__ import annotations
 
@@ -74,7 +75,8 @@ def draw_frame(frame: np.ndarray, items: List[VehicleDraw], panel: Optional[Pane
     classes = "  ".join(f"{CLASS_SHORT.get(c, c)} {panel.by_class.get(c, 0)}" for c in CLASS_SHORT)
     lines = [
         (f"t {_fmt_t(panel.t)} / {_fmt_t(panel.duration)}   frame {panel.frame}", (255, 255, 255)),
-        (f"vehicles tracked in view: {panel.visible}   (raw detections: {panel.detections})", (255, 255, 255)),
+        (f"vehicles tracked in this frame: {panel.visible}   (raw detections: {panel.detections})",
+         (255, 255, 255)),
         (f"MOVING {st.get(MOVING, 0)}", STATE_BGR[MOVING]),
         (f"STATIONARY {st.get(STATIONARY, 0)}", STATE_BGR[STATIONARY]),
         (f"UNKNOWN {st.get(UNKNOWN, 0)}", STATE_BGR[UNKNOWN]),
@@ -93,4 +95,43 @@ def draw_frame(frame: np.ndarray, items: List[VehicleDraw], panel: Optional[Pane
     for i, (s, col) in enumerate(lines):
         cv2.putText(out, s, (x0 + int(7 * u), y0 + int(5 * u) + lh * (i + 1) - int(4 * u)),
                     FONT, pfs, col, 1, cv2.LINE_AA)
+    return out
+
+
+def summary_lines(vehicles: Dict, duration: float) -> List[Tuple[str, Tuple[int, int, int]]]:
+    """The closing card's lines from the report's ``vehicles`` totals."""
+    white = (255, 255, 255)
+    by_class = vehicles.get("by_class") or {}
+    dom = vehicles.get("tracks_by_dominant_state") or {}
+    peak_at = vehicles.get("peak_at_t")
+    return [
+        (f"Whole video ({_fmt_t(duration)}): vehicle tracking totals", white),
+        (f"vehicles tracked: {vehicles.get('unique_track_ids', 0)} IDs "
+         f"({vehicles.get('unique_track_ids_lasting_ge_1s', 0)} lasting at least 1 s)", white),
+        (f"most at once: {vehicles.get('peak_simultaneous_tracked', 0)}"
+         + (f" (at {_fmt_t(peak_at)})" if peak_at is not None else ""), white),
+        ("  ".join(f"{CLASS_SHORT.get(c, c)} {by_class.get(c, 0)}" for c in CLASS_SHORT), white),
+        (f"mostly MOVING {dom.get('moving', 0)}", STATE_BGR[MOVING]),
+        (f"mostly STATIONARY {dom.get('stationary', 0)}", STATE_BGR[STATIONARY]),
+        (f"UNKNOWN {dom.get('unknown', 0)}", STATE_BGR[UNKNOWN]),
+        ("estimates, unvalidated: one vehicle can have several IDs", (190, 190, 190)),
+    ]
+
+
+def draw_summary(frame: np.ndarray, vehicles: Dict, duration: float,
+                 out_size: Optional[Tuple[int, int]] = None) -> np.ndarray:
+    """The last frame, dimmed, with the whole run's totals in the middle (the video's last card)."""
+    h0, w0 = frame.shape[:2]
+    w, h = out_size or (w0, h0)
+    out = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA) if (w, h) != (w0, h0) else frame.copy()
+    out = (out * 0.3).astype(frame.dtype)
+    u = max(w, h) / 1280.0
+    lines = summary_lines(vehicles, duration)
+    fs = 0.75 * u
+    lh = max(14, int(34 * u))
+    width = max(cv2.getTextSize(s, FONT, fs, 1)[0][0] for s, _ in lines)
+    x0 = max(int(10 * u), (w - width) // 2)
+    y0 = max(lh, (h - lh * len(lines)) // 2 + lh)
+    for i, (s, col) in enumerate(lines):
+        cv2.putText(out, s, (x0, y0 + i * lh), FONT, fs, col, max(1, int(round(1.5 * u))), cv2.LINE_AA)
     return out

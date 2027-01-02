@@ -1,4 +1,7 @@
-"""pgvector table of keyframe documents, one row per (account, video, keyframe).
+"""pgvector table of frame documents, one row per (account, video, frame).
+
+A video's rows come from one source at a time: its 3D reconstruction's keyframes
+(``frame_0012``) or, without one, its extracted frames (``frame12``); see :mod:`.indexer`.
 
 Uses ``psycopg2`` (already a dependency) and plain SQL; vectors are passed as pgvector text
 literals with a ``::vector`` cast, so no extra client package is needed. The table lives in its
@@ -133,6 +136,17 @@ def get(account_id, video_id, frames: List[str]) -> List[Dict[str, Any]]:
                     "AND frame = ANY(%s)", (str(account_id), str(video_id), list(frames)))
         rows = {f: {"frame": f, "t": t, "content": c} for f, t, c in cur.fetchall()}
     return [rows[f] for f in frames if f in rows]
+
+
+def frame_ids(account_id, video_id) -> List[str]:
+    """The frame ids stored for this account's video (which frames the index was built from)."""
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s)", (TABLE,))
+        if cur.fetchone()[0] is None:
+            return []
+        cur.execute(f"SELECT frame FROM {TABLE} WHERE account_id = %s AND video_id = %s",
+                    (str(account_id), str(video_id)))
+        return [f for (f,) in cur.fetchall()]
 
 
 def delete_video(account_id, video_id) -> None:

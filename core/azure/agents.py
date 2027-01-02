@@ -60,6 +60,13 @@ _SEARCH_DOWN_ASK_OBJECT_MESSAGE = (
     "Frame search is unavailable right now. Ask about a specific object or place, for example "
     "“where is the footbridge?”, to get an answer from this video's 3D map."
 )
+# Replies from the local frame search (no 3D needed), by why it found nothing.
+_FRAMES_MESSAGES = {
+    "indexing": "This video's frames are being prepared for search. Ask again in a few minutes.",
+    "no_frames": ("This video has no frames to search yet. Extract its frames (or run a 3D "
+                  "reconstruction), then ask again."),
+    "no_match": "Nothing in this video's frames matches that question.",
+}
 
 _PHRASE_STOPWORDS = {
     "a", "an", "the", "is", "are", "was", "were", "be", "how", "far", "what", "where", "when", "which",
@@ -364,26 +371,74 @@ def _account_video_context(account_id: Optional[str], video_id: Optional[str]) -
 _LOCAL_RAG_RESERVE_SECONDS = 10
 
 
-def _local_rag_hits(query_text, account_id, video_id, deadline) -> list:
-    """Retrieved keyframes from the local index, or ``[]``; starts indexing a video that has none."""
+def _local_rag_hits(query_text, account_id, video_id, deadline, plan=None, why=None) -> list:
+    """Retrieved frames from the local index, or ``[]``; starts indexing a video that has none.
+
+    With a catalog ``plan`` (core/local_rag/planner.py) the index is built from the best frames
+    the video has, and one that is stale or built from worse frames is rebuilt in the background
+    while its current rows still answer. ``why`` (a dict) receives ``reason`` when nothing came
+    back: off, unavailable, indexing, no_frames or no_match.
+    """
+    why = why if why is not None else {}
     try:
         from core import local_rag  # noqa: PLC0415
 
         if not local_rag.enabled():
+            why["reason"] = "off"
             return []
         from core.local_rag import answer, indexer  # noqa: PLC0415
 
+        source = plan.best_index if plan is not None else None
+        kwargs = {"source": source} if source else {}
         status = indexer.index_status(account_id, video_id)
         if status == indexer.MISSING:
             if indexer.get_state(account_id, video_id).get("state") != indexer.RUNNING:
-                indexer.start(account_id, video_id)
+                indexer.start(account_id, video_id, **kwargs)
+            why["reason"] = ("no_frames" if plan is not None and plan.known and not source
+                             else "indexing")
             return []
         if status != indexer.READY:
+            why["reason"] = "unavailable"
             return []
-        return answer.gather(query_text, account_id, video_id, deadline)
+        if plan is not None and plan.wants_rebuild() and \
+                indexer.get_state(account_id, video_id).get("state") != indexer.RUNNING:
+            indexer.start(account_id, video_id, **kwargs)  # the current rows answer meanwhile
+        hits = answer.gather(query_text, account_id, video_id, deadline)
+        if not hits:
+            why["reason"] = "no_match"
+        return hits
     except Exception as exc:  # noqa: BLE001 - the 3D map answer still stands
         logger.warning("local rag unavailable: %s", exc)
+        why["reason"] = "unavailable"
         return []
+
+
+def _index_kind(hits) -> str:
+    """The ledger kind of the local index the hits came from (for the stale note)."""
+    from core.local_rag import indexer  # noqa: PLC0415
+
+    return f"frame_docs:{indexer.source_of(h['frame'] for h in hits)}"
+
+
+def _chat_plan(account_id, video_id):
+    from core.local_rag import planner  # noqa: PLC0415
+
+    return planner.plan(account_id, video_id)
+
+
+def _exact_answer(query_text, account_id, video_id) -> Optional[str]:
+    """A plain vehicle count answered from the object store alone (apps/videos/object_chat.py)."""
+    if not video_id or not str(video_id).isdigit():
+        return None
+    try:
+        from apps.videos import object_chat, object_store  # noqa: PLC0415
+
+        if not object_store.enabled():
+            return None
+        return object_chat.exact_answer(query_text, account_id, video_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("exact answer unavailable: %s", type(exc).__name__)
+        return None
 
 
 def _local_rag_look(query_text, account_id, video_id, hits, deadline) -> list:
@@ -1036,9 +1091,12 @@ class FoundryAgents:
         # The team may only use the budget up to here; the rest is reserved for
         # the consolidation run so it is never starved.
         team_deadline = deadline - min(_CONSOLIDATION_RESERVE_SECONDS, _CHAT_TURN_MAX_SECONDS / 2)
-        use_scene = bool(video_id) and str(video_id).isdigit() and _vggt_enabled()
+        # One read of the video's catalog decides which sources run (core/local_rag/planner.py).
+        plan = _chat_plan(account_id, video_id)
+        use_scene = (bool(video_id) and str(video_id).isdigit() and _vggt_enabled()
+                     and plan.may_have("reconstruction"))
 
-        mapped = _map_answer(query_text, account_id, video_id, deadline)
+        mapped = _map_answer(query_text, account_id, video_id, deadline) if plan.may_have("map") else None
         if mapped:
             # The user asked for the orthomosaic: answered (and measured) on it, not on keyframes.
             if media is not None:
@@ -1048,17 +1106,28 @@ class FoundryAgents:
                     media["imageUrl"] = mapped["imageUrl"]
             return mapped["text"]
 
+        exact = _exact_answer(query_text, account_id, video_id) if plan.may_have("tracks") else None
+        if exact:
+            # A plain vehicle count: exact from the tracks, no model needed (and none rewrites it).
+            if media is not None:
+                media["exactAnswer"] = True
+                media["usedKinds"] = ["tracks"]
+            return exact
+
         if not search_service_up(self.config):
             # Every team member depends on Azure AI Search; don't wait on them. Answer from the
             # stored 3D map: the object the question names, else an overview of the video,
             # else an accurate (service-agnostic) message.
-            if not use_scene:  # no video, or 3D reconstruction is not enabled on this deployment
-                return _SEARCH_DOWN_MESSAGE
+            if not use_scene:
+                # No 3D map to use: the local index of the video's frames answers on its own.
+                if not video_id or not str(video_id).isdigit():
+                    return _SEARCH_DOWN_MESSAGE
+                return self._answer_from_frames(query_text, account_id, video_id, deadline, plan, media)
             scene_future = _SCENE_POOL.submit(self._run_scene_in_thread, query_text, account_id,
                                               video_id, deadline)
             # Local stand-in for the search team (core/local_rag): keyframe captions in pgvector,
             # searched while the 3D map runs, then narrated with the 3D map answer.
-            hits = _local_rag_hits(query_text, account_id, video_id, deadline)
+            hits = _local_rag_hits(query_text, account_id, video_id, deadline, plan=plan)
             # Counting questions: the vision model also looks at the top keyframes found above.
             looks = _local_rag_look(query_text, account_id, video_id, hits, deadline) if hits else []
             scene = self._collect_scene(
@@ -1078,7 +1147,7 @@ class FoundryAgents:
                         # Counted in the keyframe images themselves; see chat_refine.refine().
                         media["fromKeyframeImages"] = True
                     if media is not None:
-                        media["usedKinds"] = ["frame_docs:local"]  # for the stale note
+                        media["usedKinds"] = [_index_kind(hits)]  # for the stale note
                     return text
             if not answer:
                 return (_SEARCH_DOWN_ASK_OBJECT_MESSAGE if self._has_scene_map(account_id, video_id)
@@ -1188,6 +1257,24 @@ class FoundryAgents:
             logger.info("3D map search for %r unavailable: %s", phrase, res.get("reason"))
             return None
         return {"text": text, "image_url": res.get("heatmap_url"), "state": res.get("state"), "term": phrase}
+
+    @staticmethod
+    def _answer_from_frames(query_text, account_id, video_id, deadline, plan, media) -> str:
+        """Search down and no 3D map: answer from the local index of the video's frames (the
+        extracted frames when there is no reconstruction), else say why it can't yet."""
+        why: Dict[str, Any] = {}
+        hits = _local_rag_hits(query_text, account_id, video_id, deadline, plan=plan, why=why)
+        if not hits:
+            return _FRAMES_MESSAGES.get(why.get("reason"), _SEARCH_DOWN_MESSAGE)
+        looks = _local_rag_look(query_text, account_id, video_id, hits, deadline)
+        text = _local_rag_answer(query_text, hits, None, deadline, looks, account_id, video_id)
+        if not text:
+            return _SEARCH_DOWN_MESSAGE
+        if media is not None:
+            media["usedKinds"] = [_index_kind(hits)]  # for the stale note
+            if looks:
+                media["fromKeyframeImages"] = True  # counted in the frame images; see chat_refine
+        return text
 
     @staticmethod
     def _scene_overview(account_id, video_id) -> Optional[Dict[str, Any]]:

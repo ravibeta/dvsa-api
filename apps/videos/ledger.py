@@ -96,6 +96,7 @@ INPUTS: Dict[str, Tuple[str, ...]] = {
     "tracks": ("orthomosaic", "reconstruction"),
     "heatmap": ("tracks",),
     "frame_docs:local": ("reconstruction",),
+    "frame_docs:frames": ("keyframes",),  # the local index of the extracted frames (no 3D needed)
     "frame_docs:azure": ("keyframes",),
 }
 
@@ -206,7 +207,9 @@ def freshness(account_id, video_pk, kind: str, variant: Optional[str] = None) ->
 
 # What a user re-runs to refresh each kind.
 REFRESH = {"tracks": "re-run vehicle tracking", "frame_docs": "re-run the 3D reconstruction",
-           "reconstruction": "re-run the 3D reconstruction", "orthomosaic": "rebuild the orthomosaic"}
+           "reconstruction": "re-run the 3D reconstruction", "orthomosaic": "rebuild the orthomosaic",
+           # Chat rebuilds a stale local index by itself (core/azure/agents._local_rag_hits).
+           "frame_docs:local": "ask again in a few minutes", "frame_docs:frames": "ask again in a few minutes"}
 
 
 def stale_note(account_id, video_pk, kinds: Iterable[str]) -> Optional[str]:
@@ -218,11 +221,23 @@ def stale_note(account_id, video_pk, kinds: Iterable[str]) -> Optional[str]:
         kind, _, variant = spec.partition(":")
         fresh = freshness(account_id, video_pk, kind, variant or None)
         if fresh.get("stale"):
+            refresh = REFRESH.get(spec) or REFRESH.get(kind, "rebuild it")
             parts.append(f"the {NAMES.get(kind, kind)} may be out of date ({fresh['staleBecause']}); "
-                         f"{REFRESH.get(kind, 'rebuild it')} for current results")
+                         f"{refresh} for current results")
     if not parts:
         return None
     return "Note: " + "; ".join(parts) + "."
+
+
+def forget(account_id, video_pk, kind: str, variant: str) -> None:
+    """Drop one catalog row whose artifact was replaced by another variant. Never raises."""
+    try:
+        from .models import VideoArtifact  # noqa: PLC0415
+
+        VideoArtifact.objects.filter(account_id=str(account_id), video_pk=int(video_pk), kind=kind,
+                                     variant=variant).delete()
+    except Exception as exc:  # noqa: BLE001
+        logger.info("ledger: %s:%s for %s/%s not dropped: %s", kind, variant, account_id, video_pk, exc)
 
 
 def artifacts(account_id, video_pk) -> List[Any]:
@@ -619,15 +634,21 @@ def backfill(config, entity) -> Dict[str, Any]:
         if str(setting("DVSA_PGVECTOR_URL", "")):
             n = store.count(account_id, video_pk)
             if n:
+                try:  # which frames the rows were built from: 3D keyframes or extracted frames
+                    variant = indexer.source_of(store.frame_ids(account_id, video_pk))
+                except Exception as exc:  # noqa: BLE001
+                    logger.info("ledger backfill: pgvector frames for %s unread: %s", video_pk, type(exc).__name__)
+                    variant = indexer.LOCAL
+
                 def write_local():
                     rows = store.rows(account_id, video_pk)
                     model = rows[0]["model"] if rows else indexer.model_id()
                     return snapshots.snapshot_local_docs(account_id, video_pk, rows, model, config)
 
                 path, state = snap(snapshots.LOCAL_DOCS, write_local)
-                record(account_id, video_pk, "frame_docs", store.TABLE, store="pgvector", variant="local",
+                record(account_id, video_pk, "frame_docs", store.TABLE, store="pgvector", variant=variant,
                        producer="backfill", items=n, params={"snapshot": path}, state=state, rebuilt=False)
-                kinds.append("frame_docs:local")
+                kinds.append(f"frame_docs:{variant}")
     except Exception as exc:  # noqa: BLE001
         logger.info("ledger backfill: pgvector count for %s failed: %s", video_pk, type(exc).__name__)
     try:
